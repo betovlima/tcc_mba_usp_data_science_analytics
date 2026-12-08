@@ -452,6 +452,299 @@ def compare_session(collector, db):
     LOG.info("Comparison saved in %s; run_id=%s", target.full_name, run_id)
 
 
+
+def latency_stats(values):
+    import math
+    import statistics
+    values = sorted(values)
+    if not values:
+        return {"n": 0}
+    return {"n": len(values), "mean": statistics.mean(values),
+            "median": statistics.median(values),
+            "p95": values[math.ceil(.95 * len(values)) - 1],
+            "max": values[-1], "min": values[0]}
+
+
+def live_compare(collector, db):
+    """Concurrent single-symbol probe; no REST backfill contaminates WS timing."""
+    import math
+    import threading
+    from uuid import uuid4
+
+    import yfinance as yf
+
+    args = collector.args
+    day = now().astimezone(NY).date().isoformat()
+    if args.date and args.date != day:
+        raise SystemExit("--live-compare exige a data atual de Nova York")
+    session = collector.calendar.date_to_session(day, direction="none")
+    start, end = collector.bounds(session)
+    if now() >= end:
+        raise SystemExit("Pregao encerrado. Execute --live-compare durante o proximo pregao.")
+    target = db[args.collection + "_live"]
+    run_id = uuid4().hex
+    started = now()
+    # Exclude the first partial bucket if the experiment starts mid-candle.
+    first = max(start, bucket(started))
+    if first < started and first != start:
+        first += FIVE
+    elif first == start and started > start:
+        first += FIVE
+    deadline = end + timedelta(seconds=60)
+    if args.duration_minutes:
+        deadline = min(deadline, started + timedelta(minutes=args.duration_minutes))
+    stop = threading.Event()
+    errors = []
+    fields = ("open", "high", "low", "close", "volume")
+
+    def record(kind, source, **extra):
+        target.insert_one({"run_id": run_id, "kind": kind, "source": source,
+                           "symbol": collector.symbol, "session": day,
+                           "recorded_at": now(), **extra})
+
+    record("run", "system", started_at=started, eligible_start=first,
+           session_end=end, deadline=deadline, yahoo_poll_seconds=args.poll_seconds)
+    LOG.info("LIVE run_id=%s; eligible from %s NY; until %s NY",
+             run_id, first.astimezone(NY), deadline.astimezone(NY))
+
+    def active():
+        return not stop.is_set() and now() < deadline
+
+    def publish(source, timeframe, t, observed, values, state, **meta):
+        # Record post-close observations only, preserving the first and all changes.
+        candle_end = min(t + (ONE if timeframe == "1m" else FIVE), end)
+        if t < first or t >= end or observed < candle_end or observed > deadline:
+            return
+        signature = tuple(values[k] for k in fields) + (meta.get("minutes_observed"),)
+        previous = state.get(t)
+        if previous == signature:
+            return
+        state[t] = signature
+        record("candle", source, timeframe=timeframe, timestamp=t,
+               candle_end=candle_end, observed_at=observed,
+               latency_seconds=(observed - candle_end).total_seconds(),
+               observation="first" if previous is None else "revision",
+               **values, **meta)
+        if timeframe == "5m":
+            LOG.info("%s 5m %s %s latency=%.3fs close=%s",
+                     source, t.astimezone(NY), "first" if previous is None else "revision",
+                     (observed - candle_end).total_seconds(), values["close"])
+
+    def iex_worker():
+        minute_rows, state_1m, state_5m = {}, {}, {}
+        next_bucket = first
+        retries = 0
+
+        def publish_bucket(t, observed):
+            if observed < min(t + FIVE, end):
+                return
+            rows = [minute_rows[t + i * ONE] for i in range(5)
+                    if t + i * ONE in minute_rows and t + i * ONE < end]
+            if not rows:
+                return
+            agg = aggregate(rows, t, min(t + FIVE, end))
+            publish("iex_ws", "5m", t, observed,
+                    {k: agg[k] for k in fields}, state_5m,
+                    minutes_observed=agg["minutes_observed"],
+                    minutes_expected=agg["minutes_expected"])
+
+        def flush():
+            nonlocal next_bucket
+            observed = now()
+            while next_bucket < end and observed >= min(next_bucket + FIVE, end):
+                publish_bucket(next_bucket, observed)
+                next_bucket += FIVE
+
+        while active():
+            try:
+                with connect(WS, open_timeout=10, close_timeout=2,
+                             ping_interval=20, ping_timeout=20) as socket:
+                    greeting, _ = collector.receive(socket)
+                    if not any(m.get("msg") == "connected" for m in greeting):
+                        raise RuntimeError("Missing connection acknowledgement")
+                    socket.send(json.dumps(collector.auth))
+                    ack, _ = collector.receive(socket)
+                    if not any(m.get("msg") == "authenticated" for m in ack):
+                        raise PermissionError("Authentication not confirmed")
+                    socket.send(json.dumps({"action": "subscribe", "bars": [collector.symbol],
+                                            "updatedBars": [collector.symbol]}))
+                    ack, _ = collector.receive(socket)
+                    if not any(m.get("T") == "subscription"
+                               and collector.symbol in m.get("bars", [])
+                               and collector.symbol in m.get("updatedBars", []) for m in ack):
+                        raise RuntimeError("Subscription not confirmed")
+                    record("connected", "iex_ws")
+                    retries = 0
+                    while active():
+                        try:
+                            messages, observed = collector.receive(socket, timeout=0.5)
+                        except TimeoutError:
+                            flush()
+                            continue
+                        for m in messages:
+                            if m.get("T") not in ("b", "u") or m.get("S") != collector.symbol:
+                                continue
+                            t = parse_ts(m["t"])
+                            if not first <= t < end or observed < t + ONE or observed > deadline:
+                                continue
+                            values = dict(zip(fields, (m["o"], m["h"], m["l"], m["c"], m["v"])))
+                            minute_rows[t] = {"timestamp": t, "transport": "iex_ws", **values}
+                            publish("iex_ws", "1m", t, observed, values, state_1m,
+                                    event_type=m["T"])
+                            publish_bucket(bucket(t), observed)
+                        flush()
+            except PermissionError as exc:
+                record("error", "iex_ws", error_type=type(exc).__name__, detail=str(exc))
+                errors.append("iex_ws authentication/subscription")
+                return
+            except (OSError, RuntimeError, TimeoutError, WebSocketException) as exc:
+                retries += 1
+                record("disconnect", "iex_ws", error_type=type(exc).__name__)
+                LOG.warning("IEX disconnected: %s", type(exc).__name__)
+                flush()
+                stop.wait(min(30, 2 ** min(retries, 5)))
+        flush()
+
+    def yahoo_worker():
+        ticker = yf.Ticker(collector.symbol)
+        state = {}
+        failures = 0
+        while active():
+            requested = now()
+            try:
+                # period=1d avoids a historical end time and its potential cache.
+                frame = ticker.history(period="1d", interval="5m", prepost=False,
+                                       actions=False, auto_adjust=False, back_adjust=False,
+                                       repair=False, rounding=False, timeout=10,
+                                       raise_errors=True)
+                observed = now()
+                count = 0
+                newest = None
+                for ts, bar in frame.iterrows():
+                    t = ts.to_pydatetime()
+                    if t.tzinfo is None:
+                        raise ValueError("Yahoo timestamp without timezone")
+                    t = t.astimezone(UTC)
+                    if not start <= t < end or observed < min(t + FIVE, end):
+                        continue
+                    vals = [float(bar[k]) for k in ("Open", "High", "Low", "Close", "Volume")]
+                    if not all(math.isfinite(v) for v in vals):
+                        continue
+                    vals[-1] = int(vals[-1])
+                    count += 1
+                    newest = t if newest is None else max(newest, t)
+                    publish("yahoo_rest", "5m", t, observed, dict(zip(fields, vals)), state)
+                record("poll", "yahoo_rest", requested_at=requested, observed_at=observed,
+                       request_seconds=(observed - requested).total_seconds(),
+                       closed_bars=count, newest_closed_bar=newest)
+                failures = 0
+            except Exception as exc:
+                failures += 1
+                record("poll_error", "yahoo_rest", requested_at=requested,
+                       error_type=type(exc).__name__)
+                LOG.warning("Yahoo poll failed: %s", type(exc).__name__)
+            # Backoff on failures, including rate limits; never parallelize polls.
+            delay = args.poll_seconds if not failures else min(120, args.poll_seconds * 2 ** min(failures, 5))
+            stop.wait(max(0, delay - (now() - requested).total_seconds()))
+
+    def guarded(worker, source):
+        try:
+            worker()
+        except Exception as exc:
+            LOG.exception("%s worker stopped", source)
+            errors.append(source)
+            record("error", source, error_type=type(exc).__name__)
+
+    threads = [threading.Thread(target=guarded, args=(worker, source), name=source)
+               for worker, source in ((iex_worker, "iex_ws"), (yahoo_worker, "yahoo_rest"))]
+    for thread in threads:
+        thread.start()
+    try:
+        while any(thread.is_alive() for thread in threads) and active():
+            stop.wait(0.5)
+    except KeyboardInterrupt:
+        LOG.info("Coleta interrompida pelo usuario.")
+    finally:
+        stopped = min(now(), deadline)
+        stop.set()
+        for thread in threads:
+            thread.join()
+    record("run_end", "system", stopped_at=stopped, worker_errors=errors)
+    audit_live(collector, db, run_id, historical=False)
+
+
+def audit_live(collector, db, run_id, historical=True):
+    """Compare live first/last observations with a saved post-session snapshot."""
+    args = collector.args
+    target = db[args.collection + "_live"]
+    query = {"kind": "run", "symbol": collector.symbol}
+    if run_id:
+        query["run_id"] = run_id
+    run = target.find_one(query, sort=[("recorded_at", -1)])
+    if not run:
+        raise SystemExit("Nenhuma coleta live encontrada.")
+    rid = run["run_id"]
+    ended = target.find_one({"run_id": rid, "kind": "run_end"})
+    if not ended:
+        raise SystemExit("Coleta sem encerramento registrado; auditoria final indisponivel.")
+    start, end = run["eligible_start"], run["session_end"]
+    stopped = min(ended["stopped_at"], run["deadline"])
+    # Only count fully elapsed intervals; last interval may have limited observation time.
+    expected = []
+    t = start
+    while t < end and min(t + FIVE, end) <= stopped:
+        expected.append(t)
+        t += FIVE
+    expected_set = set(expected)
+    result = {"run_id": rid, "session": run["session"], "symbol": run["symbol"],
+              "expected_5m": len(expected), "worker_errors": ended.get("worker_errors", []),
+              "sources": {}}
+    reference = {}
+    if historical:
+        comp = db[args.collection + "_comparison"]
+        snapshot = comp.find_one({"kind": "summary", "symbol": run["symbol"],
+                                  "session": run["session"],
+                                  "series.sip_native_5m.status": "ok"},
+                                 sort=[("recorded_at", -1)])
+        if snapshot:
+            result["reference_run_id"] = snapshot["run_id"]
+            reference = {r["timestamp"]: r for r in comp.find({
+                "run_id": snapshot["run_id"], "kind": "bar", "feed": "sip",
+                "method": "native", "timeframe": "5m"})}
+        else:
+            result["reference_status"] = "run --compare after market close first"
+
+    for source in ("iex_ws", "yahoo_rest"):
+        grouped = {}
+        for r in target.find({"run_id": rid, "source": source, "kind": "candle",
+                              "timeframe": "5m"}).sort("observed_at", 1):
+            if r["timestamp"] in expected_set:
+                grouped.setdefault(r["timestamp"], []).append(r)
+        firsts = [rows[0]["latency_seconds"] for rows in grouped.values()]
+        lasts = [rows[-1]["latency_seconds"] for rows in grouped.values()]
+        s = {"available_5m": len(grouped), "missing_5m": len(expected_set - grouped.keys()),
+             "coverage_pct": 100 * len(grouped) / len(expected) if expected else None,
+             "first_latency_seconds": latency_stats(firsts),
+             "last_observed_change_seconds": latency_stats(lasts),
+             "candles_revised": sum(len(rows) > 1 for rows in grouped.values()),
+             "revision_events": sum(len(rows) - 1 for rows in grouped.values()),
+             "polls": target.count_documents({"run_id": rid, "source": source, "kind": "poll"}),
+             "poll_errors": target.count_documents({"run_id": rid, "source": source, "kind": "poll_error"}),
+             "disconnects": target.count_documents({"run_id": rid, "source": source, "kind": "disconnect"})}
+        if reference:
+            common = sorted(grouped.keys() & reference.keys())
+            s["sip_matched"] = len(common)
+            for label, index in (("first_vs_sip", 0), ("last_vs_sip", -1)):
+                s[label] = {}
+                for field in ("open", "high", "low", "close"):
+                    deltas = [abs(grouped[t][index][field] - reference[t][field]) for t in common]
+                    s[label][field] = {"mae_usd": sum(deltas) / len(deltas) if deltas else None,
+                                       "max_abs_usd": max(deltas, default=None)}
+        result["sources"][source] = s
+    target.insert_one({"kind": "audit", "recorded_at": now(), **result})
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--symbol", required=True, help="Um unico ativo do Rotation")
@@ -463,7 +756,14 @@ def main():
     parser.add_argument("--date", help="YYYY-MM-DD, para backfill historico")
     parser.add_argument("--backfill-only", action="store_true")
     parser.add_argument("--compare", action="store_true", help="Compare IEX/SIP/Yahoo historicos de uma sessao")
+    parser.add_argument("--live-compare", action="store_true", help="IEX WS e Yahoo REST simultaneos")
+    parser.add_argument("--live-audit", nargs="?", const="latest", help="Auditoria live com SIP historico; opcional run_id")
+    parser.add_argument("--poll-seconds", type=float, default=10)
     args = parser.parse_args()
+    if sum(bool(x) for x in (args.compare, args.live_compare, args.live_audit, args.backfill_only)) > 1:
+        parser.error("Escolha somente um modo de pesquisa")
+    if args.poll_seconds < 5:
+        parser.error("--poll-seconds deve ser >= 5")
     args.symbol = args.symbol.strip().upper()
     if not args.symbol or not all(c.isalnum() or c in ".-" for c in args.symbol):
         parser.error("Informe um unico ticker valido")
@@ -482,7 +782,11 @@ def main():
         client.admin.command("ping")
         collector = Collector(args, api_key, secret, client[args.db])
         try:
-            if args.compare:
+            if args.live_compare:
+                live_compare(collector, client[args.db])
+            elif args.live_audit:
+                audit_live(collector, client[args.db], None if args.live_audit == "latest" else args.live_audit)
+            elif args.compare:
                 compare_session(collector, client[args.db])
             else:
                 collector.run()
