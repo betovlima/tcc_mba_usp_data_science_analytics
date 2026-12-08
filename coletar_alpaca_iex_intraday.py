@@ -289,6 +289,169 @@ class Collector:
         LOG.info("Coleta encerrada. Consulte os eventos de reconciliacao REST.")
 
 
+
+def compare_session(collector, db):
+    """Snapshot independente por execução, sem modificar os dados do streaming."""
+    import math
+    from uuid import uuid4
+
+    args = collector.args
+    symbol = args.symbol
+    day = args.date or now().astimezone(NY).date().isoformat()
+    session = collector.calendar.date_to_session(day, direction="none")
+    start, end = collector.bounds(session)
+    if now() < end + timedelta(minutes=16):
+        raise SystemExit("Comparacao historica: execute apos 16 minutos do encerramento.")
+    target = db[args.collection + "_comparison"]
+    run_id = uuid4().hex
+    total_minutes = int((end - start) / ONE)
+    total_five = (total_minutes + 4) // 5
+    summary = {"run_id": run_id, "symbol": symbol, "session": day,
+               "expected_1m": total_minutes, "expected_5m": total_five,
+               "series": {}, "comparisons": {}}
+    series = {}
+
+    def normalized(t, o, h, l, c, v, minutes, feed, method):
+        if t.tzinfo is None:
+            raise ValueError("Timestamp sem timezone")
+        t = t.astimezone(UTC)
+        if not start <= t < end:
+            return None
+        vals = [float(x) for x in (o, h, l, c, v)]
+        if not all(math.isfinite(x) for x in vals):
+            return None
+        o, h, l, c, v = vals
+        if l > min(o, c) or h < max(o, c) or v < 0:
+            raise ValueError("OHLCV inconsistente")
+        return {"timestamp": t, "end_at": min(t + minutes * ONE, end),
+                "open": o, "high": h, "low": l, "close": c, "volume": int(v),
+                "transport": "historical", "symbol": symbol, "session": day,
+                "feed": feed, "method": method, "timeframe": f"{minutes}m"}
+
+    def alpaca_rows(feed, minutes):
+        params = {"timeframe": f"{minutes}Min", "feed": feed, "adjustment": "raw",
+                  "start": start.isoformat(), "end": end.isoformat(),
+                  "limit": 10000, "sort": "asc"}
+        rows = []
+        while True:
+            response = collector.http.get(f"{REST}/{symbol}/bars", params=params, timeout=20)
+            response.raise_for_status()
+            data = response.json()
+            for b in data.get("bars") or []:
+                row = normalized(parse_ts(b["t"]), b["o"], b["h"], b["l"], b["c"],
+                                 b["v"], minutes, feed, "native")
+                if row is not None:
+                    rows.append(row)
+            token = data.get("next_page_token")
+            if not token:
+                return rows
+            params["page_token"] = token
+
+    def yahoo_rows(minutes):
+        import yfinance as yf
+        # Keep Yahoo adjustment policy explicit. auto_adjust=False does not
+        # guarantee historical split-unadjusted prices.
+        frame = yf.Ticker(symbol).history(
+            start=start.astimezone(NY), end=end.astimezone(NY),
+            interval=f"{minutes}m", prepost=False, actions=False,
+            auto_adjust=False, back_adjust=False, repair=False,
+            rounding=False, timeout=20, raise_errors=True)
+        rows = []
+        for ts, b in frame.iterrows():
+            row = normalized(ts.to_pydatetime(), b["Open"], b["High"], b["Low"],
+                             b["Close"], b["Volume"], minutes, "yahoo", "native")
+            if row is not None:
+                rows.append(row)
+        return rows
+
+    def persist(feed, method, minutes, rows):
+        name = f"{feed}_{method}_{minutes}m"
+        distinct = {}
+        for row in rows:
+            t = row["timestamp"]
+            if t in distinct:
+                raise ValueError(f"Duplicate timestamp in {name}: {t}")
+            distinct[t] = row
+        docs = [{"run_id": run_id, "kind": "bar", **row,
+                 "adjustment": "raw" if feed != "yahoo" else "auto_adjust_false"}
+                for row in distinct.values()]
+        if docs:
+            target.insert_many(docs)
+        usable = {t: row for t, row in distinct.items() if "close" in row}
+        series[name] = usable
+        expected = total_minutes if minutes == 1 else total_five
+        summary["series"][name] = {
+            "status": "ok" if usable else "empty",
+            "intervals": len(distinct), "available": len(usable),
+            "coverage_pct": round(100 * len(usable) / expected, 4),
+            "volume": sum(r["volume"] for r in usable.values()),
+            "high": max((r["high"] for r in usable.values()), default=None),
+            "low": min((r["low"] for r in usable.values()), default=None)}
+        if method == "aggregated":
+            summary["series"][name]["completeness"] = {
+                status: sum(r.get("status") == status for r in distinct.values())
+                for status in ("complete", "partial", "empty")}
+
+    for feed in ("iex", "sip", "yahoo"):
+        for minutes in (1, 5):
+            name = f"{feed}_native_{minutes}m"
+            try:
+                rows = yahoo_rows(minutes) if feed == "yahoo" else alpaca_rows(feed, minutes)
+            except Exception as exc:
+                error = {"status": "error", "error_type": type(exc).__name__}
+                if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                    error["http_status"] = exc.response.status_code
+                summary["series"][name] = error
+                LOG.warning("%s failed: %s", name, error)
+                continue
+            persist(feed, "native", minutes, rows)
+            LOG.info("%s: %s", name, summary["series"][name])
+            if minutes == 1:
+                grouped = {}
+                for row in rows:
+                    grouped.setdefault(bucket(row["timestamp"]), []).append(row)
+                aggregated = []
+                t = start
+                while t < end:
+                    stop = min(t + FIVE, end)
+                    aggregated.append({
+                        "symbol": symbol, "session": day, "feed": feed,
+                        "method": "aggregated", "timeframe": "5m",
+                        "timestamp": t, "end_at": stop,
+                        **aggregate(grouped.get(t, []), t, stop)})
+                    t += FIVE
+                persist(feed, "aggregated", 5, aggregated)
+
+    def differences(left, right):
+        if left not in series or right not in series:
+            return {"status": "unavailable"}
+        a, b = series[left], series[right]
+        common = sorted(a.keys() & b.keys())
+        result = {"matched": len(common), "only_left": len(a.keys() - b.keys()),
+                  "only_right": len(b.keys() - a.keys())}
+        for field in ("open", "high", "low", "close"):
+            delta = [abs(a[t][field] - b[t][field]) for t in common]
+            relative = [100 * abs(a[t][field] - b[t][field]) / abs(b[t][field])
+                        for t in common if b[t][field] != 0]
+            result[field] = {"mae_usd": sum(delta) / len(delta) if delta else None,
+                             "max_abs_usd": max(delta, default=None),
+                             "mean_abs_pct": sum(relative) / len(relative) if relative else None}
+        result["volume_left"] = sum(a[t]["volume"] for t in common)
+        result["volume_right"] = sum(b[t]["volume"] for t in common)
+        return result
+
+    for feed in ("iex", "sip", "yahoo"):
+        left, right = f"{feed}_aggregated_5m", f"{feed}_native_5m"
+        summary["comparisons"][f"{left}_vs_{right}"] = differences(left, right)
+    for left in ("iex_aggregated_5m", "iex_native_5m", "yahoo_native_5m",
+                 "yahoo_aggregated_5m", "sip_aggregated_5m"):
+        summary["comparisons"][f"{left}_vs_sip_native_5m"] = differences(left, "sip_native_5m")
+    # MongoDB adds _id only to the outer document, not to summary.
+    target.insert_one({"kind": "summary", "recorded_at": now(), **summary})
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    LOG.info("Comparison saved in %s; run_id=%s", target.full_name, run_id)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--symbol", required=True, help="Um unico ativo do Rotation")
@@ -299,6 +462,7 @@ def main():
     parser.add_argument("--duration-minutes", type=float)
     parser.add_argument("--date", help="YYYY-MM-DD, para backfill historico")
     parser.add_argument("--backfill-only", action="store_true")
+    parser.add_argument("--compare", action="store_true", help="Compare IEX/SIP/Yahoo historicos de uma sessao")
     args = parser.parse_args()
     args.symbol = args.symbol.strip().upper()
     if not args.symbol or not all(c.isalnum() or c in ".-" for c in args.symbol):
@@ -309,15 +473,19 @@ def main():
         parser.error("Este teste aceita apenas MongoDB local")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     load_dotenv(Path(__file__).resolve().parent / ".env")
-    api_key = os.getenv("ALPACA_API_KEY") or os.getenv("APCA_API_KEY_ID")
+    api_key = (os.getenv("ALPACA_API_KEY_ID") or os.getenv("ALPACA_API_KEY")
+               or os.getenv("APCA_API_KEY_ID"))
     secret = os.getenv("ALPACA_SECRET_KEY") or os.getenv("APCA_API_SECRET_KEY")
     if not api_key or not secret:
-        parser.error("Configure ALPACA_API_KEY e ALPACA_SECRET_KEY no .env local")
+        parser.error("Configure ALPACA_API_KEY_ID (ou ALPACA_API_KEY) e ALPACA_SECRET_KEY no .env local")
     with MongoClient(args.mongo_uri, tz_aware=True, tzinfo=UTC, serverSelectionTimeoutMS=5000) as client:
         client.admin.command("ping")
         collector = Collector(args, api_key, secret, client[args.db])
         try:
-            collector.run()
+            if args.compare:
+                compare_session(collector, client[args.db])
+            else:
+                collector.run()
         finally:
             collector.http.close()
 
