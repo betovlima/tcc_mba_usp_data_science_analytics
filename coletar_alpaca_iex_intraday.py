@@ -18,6 +18,7 @@ import exchange_calendars as xcals
 import requests
 from dotenv import load_dotenv
 from pymongo import MongoClient
+from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
 UTC = timezone.utc
@@ -119,7 +120,11 @@ class Collector:
                    "timestamp": start, "end_at": end, "session": start.astimezone(NY).date().isoformat(),
                    "adjustment": "raw", **result}
         changed = old is None or any(old.get(k) != v for k, v in payload.items())
-        if not changed:
+        live_complete = (result["status"] == "complete"
+                         and all(r.get("first_ws_received_at") is not None for r in rows))
+        first_live = live_complete and reason.startswith("ws") and (
+            old is None or "first_complete_ws_aggregated_at" not in old)
+        if not changed and not first_live:
             return
         published = now()
         updates = {"$set": {**payload, "last_aggregated_at": published, "last_reason": reason},
@@ -127,9 +132,7 @@ class Collector:
         if result["status"] == "empty":
             updates["$unset"] = dict.fromkeys(("open", "high", "low", "close", "volume"), "")
         # Measure live publication only when every expected minute came by WS.
-        live_complete = (result["status"] == "complete"
-                         and all(r.get("first_ws_received_at") is not None for r in rows))
-        if live_complete and reason.startswith("ws"):
+        if first_live:
             updates["$min"] = {"first_complete_ws_aggregated_at": published,
                                "first_complete_ws_latency_seconds": (published - end).total_seconds()}
         self.bars.update_one({"_id": ident}, updates, upsert=True)
@@ -173,6 +176,16 @@ class Collector:
             t += FIVE
         LOG.info("REST %s returned %d minute bars", start.astimezone(NY).date(), count)
         self.event("rest_backfill", start=start, cutoff=cutoff, bars_returned=count)
+
+    def try_backfill(self, start, end):
+        try:
+            self.backfill(start, end)
+        except requests.RequestException as exc:
+            LOG.warning("REST backfill failed (%s); WS can still be tested", type(exc).__name__)
+            self.event("rest_backfill_failed", start=start, detail=type(exc).__name__,
+                       http_status=exc.response.status_code if exc.response is not None else None)
+            if self.args.backfill_only:
+                raise
 
     def receive(self, socket, timeout=15):
         raw = socket.recv(timeout=timeout)
@@ -241,7 +254,7 @@ class Collector:
                         flush()
             except PermissionError:
                 raise
-            except (OSError, RuntimeError, TimeoutError) as exc:
+            except (OSError, RuntimeError, TimeoutError, WebSocketException) as exc:
                 retries += 1
                 self.event("ws_disconnect", detail=type(exc).__name__)
                 LOG.warning("WS disconnected (%s); reconnecting", type(exc).__name__)
@@ -262,8 +275,8 @@ class Collector:
             previous = self.calendar.previous_session(previous)
             history.append(previous)
         for old in reversed(history):
-            self.backfill(*self.bounds(old))
-        self.backfill(start, end)
+            self.try_backfill(*self.bounds(old))
+        self.try_backfill(start, end)
         if self.args.backfill_only:
             return
         try:
@@ -272,8 +285,8 @@ class Collector:
             LOG.info("Interrompido pelo usuario. Dados ja persistidos.")
             return
         # Reconcile after the live measurement, not during it.
-        self.backfill(start, end)
-        LOG.info("Coleta encerrada. REST recuperou somente minutos ausentes.")
+        self.try_backfill(start, end)
+        LOG.info("Coleta encerrada. Consulte os eventos de reconciliacao REST.")
 
 
 def main():
