@@ -465,6 +465,103 @@ def latency_stats(values):
             "max": values[-1], "min": values[0]}
 
 
+def write_live_report(args, db, run_id=None):
+    """Read-only point-in-time export, including active runs; no provider calls."""
+    from uuid import uuid4
+    target = db[args.collection + "_live"]
+    cutoff = now()
+    query = {"kind": "run", "symbol": args.symbol, "recorded_at": {"$lte": cutoff}}
+    if run_id:
+        query["run_id"] = run_id
+    run = target.find_one(query, sort=[("recorded_at", -1)])
+    if not run:
+        raise ValueError("Nenhuma coleta live encontrada.")
+    rid = run["run_id"]
+    ended = target.find_one({"run_id": rid, "kind": "run_end", "recorded_at": {"$lte": cutoff}})
+    start, end = run["eligible_start"], run["session_end"]
+    stopped = min(cutoff, run["deadline"], ended["stopped_at"] if ended else cutoff)
+    fields = ("open", "high", "low", "close", "volume")
+    allowed = ("kind", "source", "timeframe", "timestamp", "candle_end",
+               "observed_at", "recorded_at", "observation", "latency_seconds",
+               "minutes_observed", "minutes_expected", "event_type", "requested_at",
+               "request_seconds", "closed_bars", "newest_closed_bar", "error_type",
+               *fields)
+    rows = [{k: row[k] for k in allowed if k in row}
+            for row in target.find({"run_id": rid, "recorded_at": {"$lte": cutoff},
+                "kind": {"$in": ["candle", "poll", "poll_error", "connected", "disconnect", "error"]}},
+                {"_id": 0, **{k: 1 for k in allowed}}).sort([("recorded_at", 1), ("_id", 1)])]
+    result = {"schema": "iex_live_report_v1", "run_id": rid, "symbol": run["symbol"],
+              "session": run["session"], "status": "final" if ended else "partial",
+              "generated_at_utc": cutoff, "eligible_start": start, "session_end": end,
+              "observation_cutoff": stopped, "deadline": run["deadline"],
+              "worker_errors": ended.get("worker_errors", []) if ended else None,
+              "methodology": {"latency": "observed_at minus candle_end; seconds",
+                              "coverage": "elapsed eligible closed intervals only; recent bars may still arrive",
+                              "price_comparison": "IEX versus Yahoo, neither is ground truth; SIP comparison separate",
+                              "observations": "first and changed values, not all repeated polls"},
+              "sources": {}, "matched_5m": [], "observations": rows}
+    groups = {}
+    for source, timeframe, step in (("iex_ws", "1m", ONE), ("iex_ws", "5m", FIVE),
+                                    ("yahoo_rest", "5m", FIVE)):
+        expected = set()
+        t = start
+        while t < end and min(t + step, end) <= stopped:
+            expected.add(t)
+            t += step
+        grouped = {}
+        for row in rows:
+            if (row["kind"] == "candle" and row["source"] == source and
+                    row.get("timeframe") == timeframe and row.get("timestamp") in expected and
+                    row.get("observed_at", cutoff) <= stopped):
+                grouped.setdefault(row["timestamp"], []).append(row)
+        for observations in grouped.values():
+            observations.sort(key=lambda x: (x["observed_at"], x["recorded_at"]))
+        groups[(source, timeframe)] = grouped
+        stats = {"expected": len(expected), "available": len(grouped),
+                 "missing": sorted(expected - grouped.keys()),
+                 "coverage_pct": 100 * len(grouped) / len(expected) if expected else None,
+                 "first_latency_seconds": latency_stats([v[0]["latency_seconds"] for v in grouped.values()]),
+                 "last_observed_change_seconds": latency_stats([v[-1]["latency_seconds"] for v in grouped.values()]),
+                 "candles_revised": sum(len(v) > 1 for v in grouped.values()),
+                 "revision_events": sum(len(v)-1 for v in grouped.values())}
+        if source == "iex_ws" and timeframe == "5m":
+            stats["complete_5m"] = sum(v[-1].get("minutes_observed") == v[-1].get("minutes_expected") == 5
+                                      for v in grouped.values())
+            stats["partial_5m"] = len(grouped) - stats["complete_5m"]
+        result["sources"].setdefault(source, {})[timeframe] = stats
+    for source in ("iex_ws", "yahoo_rest"):
+        events = [r for r in rows if r["source"] == source]
+        result["sources"][source]["events"] = {k: sum(r["kind"] == k for r in events)
+            for k in ("connected", "disconnect", "error", "poll", "poll_error")}
+    left, right = groups[("iex_ws", "5m")], groups[("yahoo_rest", "5m")]
+    for t in sorted(left.keys() & right.keys()):
+        a, b = left[t][-1], right[t][-1]
+        result["matched_5m"].append({"timestamp": t,
+            "iex_first_latency_seconds": left[t][0]["latency_seconds"],
+            "yahoo_first_latency_seconds": right[t][0]["latency_seconds"],
+            "iex_minutes_observed": a.get("minutes_observed"),
+            "iex_latest": {k: a[k] for k in fields}, "yahoo_latest": {k: b[k] for k in fields},
+            "iex_minus_yahoo": {k: a[k]-b[k] for k in fields},
+            "close_difference_pct": 100*(a["close"]/b["close"]-1) if b["close"] else None})
+    result["matched_count"] = len(result["matched_5m"])
+    # Atomic replacement: an upload never sees a half-written JSON file.
+    folder = Path(args.report_dir).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    if not rid or not all(c.isalnum() or c in "-_" for c in rid):
+        raise ValueError("Invalid run_id for report filename")
+    dest = folder / f"{run['symbol']}_{run['session']}_{rid}_{result['status']}.json"
+    temp = folder / f".{dest.name}.{uuid4().hex}.tmp"
+    try:
+        temp.write_text(json.dumps(result, ensure_ascii=False, indent=2,
+                                   default=lambda x: x.isoformat() if isinstance(x, datetime) else str(x)),
+                        encoding="utf-8")
+        os.replace(temp, dest)
+    finally:
+        temp.unlink(missing_ok=True)
+    LOG.info("REPORT %s | matched=%d | %s", result["status"], result["matched_count"], dest)
+    return dest
+
+
 def live_compare(collector, db):
     """Concurrent single-symbol probe; no REST backfill contaminates WS timing."""
     import math
@@ -496,6 +593,22 @@ def live_compare(collector, db):
     stop = threading.Event()
     errors = []
     fields = ("open", "high", "low", "close", "volume")
+    diagnostic_lock = threading.Lock()
+    counts = {key: {"first": 0, "revision": 0} for key in
+              (("iex_ws", "1m"), ("iex_ws", "5m"), ("yahoo_rest", "5m"))}
+    diagnostic = {"status": "connecting", "last_data": None, "polls": 0,
+                  "poll_errors": 0, "disconnects": 0}
+
+    def heartbeat():
+        with diagnostic_lock:
+            d = diagnostic.copy()
+            c = {k: v.copy() for k, v in counts.items()}
+        age = "n/a" if d["last_data"] is None else f"{time.monotonic()-d['last_data']:.1f}s"
+        LOG.info("HEARTBEAT %s | IEX=%s last_data=%s disconnects=%d | "
+                 "IEX 1m=%s 5m=%s | Yahoo 5m=%s polls=%d errors=%d",
+                 collector.symbol, d["status"], age, d["disconnects"],
+                 c[("iex_ws", "1m")], c[("iex_ws", "5m")], c[("yahoo_rest", "5m")],
+                 d["polls"], d["poll_errors"])
 
     def record(kind, source, **extra):
         target.insert_one({"run_id": run_id, "kind": kind, "source": source,
@@ -506,6 +619,8 @@ def live_compare(collector, db):
            session_end=end, deadline=deadline, yahoo_poll_seconds=args.poll_seconds)
     LOG.info("LIVE run_id=%s; eligible from %s NY; until %s NY",
              run_id, first.astimezone(NY), deadline.astimezone(NY))
+    LOG.info("LIVE %s | MongoDB=%s | Yahoo poll=%.1fs | reports=%.1fs | first eligible=%s NY",
+             collector.symbol, target.full_name, args.poll_seconds, args.report_seconds, first.astimezone(NY))
 
     def active():
         return not stop.is_set() and now() < deadline
@@ -525,10 +640,14 @@ def live_compare(collector, db):
                latency_seconds=(observed - candle_end).total_seconds(),
                observation="first" if previous is None else "revision",
                **values, **meta)
-        if timeframe == "5m":
-            LOG.info("%s 5m %s %s latency=%.3fs close=%s",
-                     source, t.astimezone(NY), "first" if previous is None else "revision",
-                     (observed - candle_end).total_seconds(), values["close"])
+        observation = "first" if previous is None else "revision"
+        with diagnostic_lock:
+            counts[(source, timeframe)][observation] += 1
+        coverage = (f" coverage={meta['minutes_observed']}/{meta['minutes_expected']}"
+                    if "minutes_observed" in meta else "")
+        LOG.info("%s %s %s %s | O=%s H=%s L=%s C=%s V=%s | latency=%.3fs%s",
+                 source, timeframe, t.astimezone(NY), observation,
+                 *(values[k] for k in fields), (observed-candle_end).total_seconds(), coverage)
 
     def iex_worker():
         minute_rows, state_1m, state_5m = {}, {}, {}
@@ -562,10 +681,12 @@ def live_compare(collector, db):
                     greeting, _ = collector.receive(socket)
                     if not any(m.get("msg") == "connected" for m in greeting):
                         raise RuntimeError("Missing connection acknowledgement")
+                    LOG.info("IEX WebSocket connected")
                     socket.send(json.dumps(collector.auth))
                     ack, _ = collector.receive(socket)
                     if not any(m.get("msg") == "authenticated" for m in ack):
                         raise PermissionError("Authentication not confirmed")
+                    LOG.info("IEX authenticated")
                     socket.send(json.dumps({"action": "subscribe", "bars": [collector.symbol],
                                             "updatedBars": [collector.symbol]}))
                     ack, _ = collector.receive(socket)
@@ -574,6 +695,9 @@ def live_compare(collector, db):
                                and collector.symbol in m.get("updatedBars", []) for m in ack):
                         raise RuntimeError("Subscription not confirmed")
                     record("connected", "iex_ws")
+                    with diagnostic_lock:
+                        diagnostic["status"] = "subscribed"
+                    LOG.info("IEX subscribed | %s | bars + updatedBars", collector.symbol)
                     retries = 0
                     while active():
                         try:
@@ -581,6 +705,9 @@ def live_compare(collector, db):
                         except TimeoutError:
                             flush()
                             continue
+                        if messages:
+                            with diagnostic_lock:
+                                diagnostic["last_data"] = time.monotonic()
                         for m in messages:
                             if m.get("T") not in ("b", "u") or m.get("S") != collector.symbol:
                                 continue
@@ -596,10 +723,16 @@ def live_compare(collector, db):
             except PermissionError as exc:
                 record("error", "iex_ws", error_type=type(exc).__name__, detail=str(exc))
                 errors.append("iex_ws authentication/subscription")
+                with diagnostic_lock:
+                    diagnostic["status"] = "auth_error"
+                LOG.error("IEX authentication/subscription failed")
                 return
             except (OSError, RuntimeError, TimeoutError, WebSocketException) as exc:
                 retries += 1
                 record("disconnect", "iex_ws", error_type=type(exc).__name__)
+                with diagnostic_lock:
+                    diagnostic["status"] = "reconnecting"
+                    diagnostic["disconnects"] += 1
                 LOG.warning("IEX disconnected: %s", type(exc).__name__)
                 flush()
                 stop.wait(min(30, 2 ** min(retries, 5)))
@@ -637,11 +770,18 @@ def live_compare(collector, db):
                 record("poll", "yahoo_rest", requested_at=requested, observed_at=observed,
                        request_seconds=(observed - requested).total_seconds(),
                        closed_bars=count, newest_closed_bar=newest)
+                with diagnostic_lock:
+                    diagnostic["polls"] += 1
+                LOG.info("Yahoo REST OK | %.3fs | closed=%d | newest=%s NY",
+                         (observed-requested).total_seconds(), count,
+                         newest.astimezone(NY) if newest else "n/a")
                 failures = 0
             except Exception as exc:
                 failures += 1
                 record("poll_error", "yahoo_rest", requested_at=requested,
                        error_type=type(exc).__name__)
+                with diagnostic_lock:
+                    diagnostic["poll_errors"] += 1
                 LOG.warning("Yahoo poll failed: %s", type(exc).__name__)
             # Backoff on failures, including rate limits; never parallelize polls.
             delay = args.poll_seconds if not failures else min(120, args.poll_seconds * 2 ** min(failures, 5))
@@ -659,8 +799,22 @@ def live_compare(collector, db):
                for worker, source in ((iex_worker, "iex_ws"), (yahoo_worker, "yahoo_rest"))]
     for thread in threads:
         thread.start()
+    next_heartbeat = time.monotonic() + 30
+    next_report = time.monotonic() + args.report_seconds
+    def report_safely():
+        try:
+            write_live_report(args, db, run_id)
+        except Exception as exc:
+            LOG.warning("Report unavailable: %s", type(exc).__name__)
     try:
         while any(thread.is_alive() for thread in threads) and active():
+            current = time.monotonic()
+            if current >= next_heartbeat:
+                heartbeat()
+                next_heartbeat = current + 30
+            if current >= next_report:
+                report_safely()
+                next_report = current + args.report_seconds
             stop.wait(0.5)
     except KeyboardInterrupt:
         LOG.info("Coleta interrompida pelo usuario.")
@@ -670,6 +824,7 @@ def live_compare(collector, db):
         for thread in threads:
             thread.join()
     record("run_end", "system", stopped_at=stopped, worker_errors=errors)
+    report_safely()
     audit_live(collector, db, run_id, historical=False)
 
 
@@ -759,11 +914,16 @@ def main():
     parser.add_argument("--live-compare", action="store_true", help="IEX WS e Yahoo REST simultaneos")
     parser.add_argument("--live-audit", nargs="?", const="latest", help="Auditoria live com SIP historico; opcional run_id")
     parser.add_argument("--poll-seconds", type=float, default=10)
+    parser.add_argument("--report-seconds", type=float, default=60, help="Intervalo dos relatorios live em segundos")
+    parser.add_argument("--report-dir", default="output/alpaca_iex", help="Diretorio local dos relatorios JSON")
+    parser.add_argument("--live-report", nargs="?", const="latest", help="Exporta coleta ativa ou encerrada; opcional run_id")
     args = parser.parse_args()
-    if sum(bool(x) for x in (args.compare, args.live_compare, args.live_audit, args.backfill_only)) > 1:
+    if sum(bool(x) for x in (args.compare, args.live_compare, args.live_audit, args.backfill_only, args.live_report)) > 1:
         parser.error("Escolha somente um modo de pesquisa")
     if args.poll_seconds < 5:
         parser.error("--poll-seconds deve ser >= 5")
+    if not 10 <= args.report_seconds <= 86400:
+        parser.error("--report-seconds deve estar entre 10 e 86400")
     args.symbol = args.symbol.strip().upper()
     if not args.symbol or not all(c.isalnum() or c in ".-" for c in args.symbol):
         parser.error("Informe um unico ticker valido")
@@ -772,6 +932,14 @@ def main():
     if urlsplit(args.mongo_uri).hostname not in ("localhost", "127.0.0.1", "::1"):
         parser.error("Este teste aceita apenas MongoDB local")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.live_report:
+        with MongoClient(args.mongo_uri, tz_aware=True, tzinfo=UTC, serverSelectionTimeoutMS=5000) as client:
+            client.admin.command("ping")
+            try:
+                write_live_report(args, client[args.db], None if args.live_report == "latest" else args.live_report)
+            except ValueError as exc:
+                parser.error(str(exc))
+        return
     load_dotenv(Path(__file__).resolve().parent / ".env")
     api_key = (os.getenv("ALPACA_API_KEY_ID") or os.getenv("ALPACA_API_KEY")
                or os.getenv("APCA_API_KEY_ID"))
@@ -780,6 +948,7 @@ def main():
         parser.error("Configure ALPACA_API_KEY_ID (ou ALPACA_API_KEY) e ALPACA_SECRET_KEY no .env local")
     with MongoClient(args.mongo_uri, tz_aware=True, tzinfo=UTC, serverSelectionTimeoutMS=5000) as client:
         client.admin.command("ping")
+        LOG.info("MongoDB connected | database=%s", args.db)
         collector = Collector(args, api_key, secret, client[args.db])
         try:
             if args.live_compare:
