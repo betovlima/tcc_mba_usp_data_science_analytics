@@ -2,6 +2,8 @@
 """Exporta barras históricas Alpaca sem filtros de preço ou movimento.
 Python 3.10+; dependências: python -m pip install python-dotenv tzdata
 Uso: python scripts/mcl_collect_alpaca_geometry.py
+Padrão: CAPR, 04 e 07 a 11/12/2026, SIP RAW, candles de 1 e 5 minutos.
+Para incluir 10 minutos, use --minutes 1 --minutes 5 --minutes 10.
 """
 import argparse
 import csv
@@ -19,11 +21,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 DEFAULT = [
-    "2026-11-30:AVGO", "2026-12-01:CAT", "2026-12-02:CAT",
-    "2026-12-03:CAT", "2026-12-04:CAT", "2026-12-07:CAT",
-    "2026-12-08:ADEA", "2026-12-09:ADEA", "2026-12-10:CAT",
-    "2026-12-11:CAPR",
+    "2026-12-04:CAPR",  # warmup anterior à semana de teste
+    "2026-12-07:CAPR", "2026-12-08:CAPR", "2026-12-09:CAPR",
+    "2026-12-10:CAPR", "2026-12-11:CAPR",
 ]
+DEFAULT_MINUTES = (1, 5)
+CHUNK_MINUTES = 90
 URL = "https://data.alpaca.markets/v2/stocks/bars"
 UTC = timezone.utc
 FIELDS = ["date", "symbol", "feed", "adjustment", "minutes", "start_utc",
@@ -72,6 +75,22 @@ def fetch(symbol, minutes, start, end, feed, headers):
         params["page_token"] = token
     return raw
 
+def fetch_session(symbol, minutes, start, end, feed, headers):
+    # 90 minutos mantém o alinhamento da grade em 1, 5 e 10 minutos.
+    # Cada bloco é [start, end); fetch() já exclui o limite direito.
+    # Se um bloco falhar, preservamos os demais e registramos a falha.
+    raw, failures = [], []
+    cursor = start
+    while cursor < end:
+        chunk_end = min(cursor + timedelta(minutes=CHUNK_MINUTES), end)
+        try:
+            raw.extend(fetch(symbol, minutes, cursor, chunk_end, feed, headers))
+        except (RuntimeError, ValueError, KeyError) as exc:
+            failures.append(dict(start_utc=cursor.isoformat(),
+                                 end_utc=chunk_end.isoformat(), error=str(exc)))
+        cursor = chunk_end
+    return raw, failures
+
 def audit(raw, day, symbol, minutes, start, end, feed, py):
     step = timedelta(minutes=minutes)
     expected = {start + i*step for i in range(int((end-start)/step))}
@@ -119,11 +138,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--session", action="append", help="YYYY-MM-DD:SYMBOL; repita se necessário")
     ap.add_argument("--feed", choices=("sip","iex"), default="sip")
-    ap.add_argument("--output", default="mcl_alpaca_geometry.zip")
+    ap.add_argument("--minutes", action="append", type=int, choices=(1, 5, 10),
+                    help="Timeframe em minutos; repita para incluir outros (padrão: 1 e 5)")
+    ap.add_argument("--output", default="mcl_alpaca_capr_2026-12-04_11.zip")
     ap.add_argument("--env-file", type=Path, default=Path(__file__).resolve().parents[1] / ".env", help="Arquivo .env local (padrão: raiz do TCC)")
     args = ap.parse_args()
     load_dotenv(dotenv_path=args.env_file, override=False)
     sessions = list(dict.fromkeys(parse_session(s) for s in (args.session or DEFAULT)))
+    timeframes = list(dict.fromkeys(args.minutes or DEFAULT_MINUTES))
     ny, py = ZoneInfo("America/New_York"), ZoneInfo("America/Asuncion")
     key = os.getenv("APCA_API_KEY_ID") or os.getenv("ALPACA_API_KEY") or os.getenv("ALPACA_API_KEY_ID") or os.getenv("ALPACA_KEY_ID") or os.getenv("ALPACA_KEY")
     secret = os.getenv("APCA_API_SECRET_KEY") or os.getenv("ALPACA_SECRET_KEY") or os.getenv("ALPACA_API_SECRET") or os.getenv("ALPACA_API_SECRET_KEY") or os.getenv("ALPACA_SECRET")
@@ -138,12 +160,14 @@ def main():
             # be full sessions; any absent slots will be reported, not fabricated.
             start = datetime.combine(day, clock(9,30),ny).astimezone(UTC)
             end = datetime.combine(day, clock(16),ny).astimezone(UTC)
-            for minutes in (1,5,10):
+            for minutes in timeframes:
                 prefix=f"{day}_{symbol}_{minutes}min"
                 try:
-                    raw = fetch(symbol,minutes,start,end,args.feed,headers)
+                    raw, failures = fetch_session(symbol,minutes,start,end,args.feed,headers)
                     archive.writestr("raw/"+prefix+".json",json.dumps(raw,ensure_ascii=False))
                     rows, report = audit(raw,day,symbol,minutes,start,end,args.feed,py)
+                    report["failed_chunks"] = failures
+                    report["complete"] = report["complete"] and not failures
                     archive.writestr("csv/"+prefix+".csv",csv_text(rows))
                     combined.extend(rows)
                     reports.append(report)
@@ -155,7 +179,9 @@ def main():
         archive.writestr("candles.csv",csv_text(combined))
         archive.writestr("coverage.json",json.dumps(reports,ensure_ascii=False,indent=2))
         archive.writestr("metadata.json",json.dumps(dict(feed=args.feed,adjustment="raw",
-            timeframes=[1,5,10], session="09:30-16:00 America/New_York",
+            timeframes=timeframes, chunk_minutes=CHUNK_MINUTES,
+            requested_sessions=[dict(date=day.isoformat(), symbol=symbol) for day,symbol in sessions],
+            session="09:30-16:00 America/New_York",
             collected_utc=datetime.now(UTC).isoformat(), source=URL),indent=2))
     print(f"Arquivo: {args.output}")
     if not all(r["complete"] for r in reports):
