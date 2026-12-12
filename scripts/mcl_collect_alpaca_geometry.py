@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Exporta barras históricas Alpaca sem filtros de preço ou movimento.
-Python 3.10+; no Windows: python -m pip install tzdata
+Python 3.10+; dependências: python -m pip install python-dotenv tzdata
 Uso: python scripts/mcl_collect_alpaca_geometry.py
 """
 import argparse
 import csv
-import getpass
 import io
 import json
 import os
@@ -16,6 +15,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
+from pathlib import Path
+from dotenv import load_dotenv
 
 DEFAULT = [
     "2026-11-30:AVGO", "2026-12-01:CAT", "2026-12-02:CAT",
@@ -119,13 +120,15 @@ def main():
     ap.add_argument("--session", action="append", help="YYYY-MM-DD:SYMBOL; repita se necessário")
     ap.add_argument("--feed", choices=("sip","iex"), default="sip")
     ap.add_argument("--output", default="mcl_alpaca_geometry.zip")
+    ap.add_argument("--env-file", type=Path, default=Path(__file__).resolve().parents[1] / ".env", help="Arquivo .env local (padrão: raiz do TCC)")
     args = ap.parse_args()
+    load_dotenv(dotenv_path=args.env_file, override=False)
     sessions = list(dict.fromkeys(parse_session(s) for s in (args.session or DEFAULT)))
     ny, py = ZoneInfo("America/New_York"), ZoneInfo("America/Asuncion")
-    key = os.getenv("APCA_API_KEY_ID") or os.getenv("ALPACA_API_KEY") or getpass.getpass("Alpaca API key: ")
-    secret = os.getenv("APCA_API_SECRET_KEY") or os.getenv("ALPACA_SECRET_KEY") or os.getenv("ALPACA_API_SECRET") or getpass.getpass("Alpaca API secret: ")
+    key = os.getenv("APCA_API_KEY_ID") or os.getenv("ALPACA_API_KEY") or os.getenv("ALPACA_API_KEY_ID") or os.getenv("ALPACA_KEY_ID") or os.getenv("ALPACA_KEY")
+    secret = os.getenv("APCA_API_SECRET_KEY") or os.getenv("ALPACA_SECRET_KEY") or os.getenv("ALPACA_API_SECRET") or os.getenv("ALPACA_API_SECRET_KEY") or os.getenv("ALPACA_SECRET")
     if not key or not secret:
-        ap.error("Credenciais ausentes")
+        ap.error("Credenciais Alpaca ausentes. Confira os nomes das variáveis no .env local ou no ambiente.")
     headers = {"APCA-API-KEY-ID":key,"APCA-API-SECRET-KEY":secret}
     reports = []
     combined = []
