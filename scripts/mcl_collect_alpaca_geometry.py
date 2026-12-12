@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Exporta barras históricas Alpaca sem filtros de preço ou movimento.
+Python 3.10+; no Windows: python -m pip install tzdata
+Uso: python scripts/mcl_collect_alpaca_geometry.py
+"""
+import argparse
+import csv
+import getpass
+import io
+import json
+import os
+import time
+import zipfile
+from datetime import date, datetime, time as clock, timedelta, timezone
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
+
+DEFAULT = [
+    "2026-11-30:AVGO", "2026-12-01:CAT", "2026-12-02:CAT",
+    "2026-12-03:CAT", "2026-12-04:CAT", "2026-12-07:CAT",
+    "2026-12-08:ADEA", "2026-12-09:ADEA", "2026-12-10:CAT",
+    "2026-12-11:CAPR",
+]
+URL = "https://data.alpaca.markets/v2/stocks/bars"
+UTC = timezone.utc
+FIELDS = ["date", "symbol", "feed", "adjustment", "minutes", "start_utc",
+          "end_utc", "start_asuncion", "end_asuncion", "open", "high",
+          "low", "close", "volume", "trade_count", "vwap"]
+
+def parse_session(value):
+    day, symbol = value.split(":", 1)
+    symbol = symbol.strip().upper()
+    if not symbol or not all(c.isalnum() or c in ".-" for c in symbol):
+        raise ValueError("Símbolo inválido")
+    return date.fromisoformat(day), symbol
+
+def stamp(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+
+def request_json(params, headers):
+    for attempt in range(4):
+        try:
+            req = Request(URL + "?" + urlencode(params), headers=headers)
+            with urlopen(req, timeout=45) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == 3:
+                raise RuntimeError(f"Alpaca HTTP {exc.code}; confira feed e acesso") from None
+            time.sleep(2**attempt)
+        except (URLError, TimeoutError):
+            if attempt == 3:
+                raise RuntimeError("Falha de conexão após quatro tentativas") from None
+            time.sleep(2**attempt)
+
+def fetch(symbol, minutes, start, end, feed, headers):
+    params = dict(symbols=symbol, timeframe=f"{minutes}Min",
+                  start=start.isoformat(), end=(end-timedelta(microseconds=1)).isoformat(),
+                  limit=10000, feed=feed, adjustment="raw", sort="asc")
+    raw, seen = [], set()
+    while True:
+        payload = request_json(params, headers)
+        raw.extend((payload.get("bars") or {}).get(symbol, []))
+        token = payload.get("next_page_token")
+        if not token:
+            break
+        if token in seen:
+            raise RuntimeError("Token de paginação repetido")
+        seen.add(token)
+        params["page_token"] = token
+    return raw
+
+def audit(raw, day, symbol, minutes, start, end, feed, py):
+    step = timedelta(minutes=minutes)
+    expected = {start + i*step for i in range(int((end-start)/step))}
+    by_time, duplicates, outside, off_grid, invalid = {}, [], [], [], []
+    for bar in raw:
+        t = stamp(bar["t"])
+        if t < start or t + step > end:
+            outside.append(t.isoformat())
+            continue
+        if t not in expected:
+            off_grid.append(t.isoformat())
+            continue
+        if t in by_time:
+            duplicates.append(t.isoformat())
+            continue
+        o, h, l, c = (bar[k] for k in ("o", "h", "l", "c"))
+        if not (0 < l <= min(o,c) <= max(o,c) <= h):
+            invalid.append(t.isoformat())
+            continue
+        by_time[t] = bar
+    rows = []
+    for t, bar in sorted(by_time.items()):
+        e = t + step
+        rows.append(dict(zip(FIELDS, [day.isoformat(), symbol, feed, "raw",
+            minutes, t.isoformat(), e.isoformat(), t.astimezone(py).isoformat(),
+            e.astimezone(py).isoformat(), bar["o"], bar["h"], bar["l"], bar["c"],
+            bar.get("v"), bar.get("n"), bar.get("vw")])))
+    missing = sorted(expected - by_time.keys())
+    report = dict(date=day.isoformat(), symbol=symbol, feed=feed, minutes=minutes,
+                  expected=len(expected), received=len(raw), valid=len(rows),
+                  missing=[t.isoformat() for t in missing],
+                  coverage_pct=100*len(rows)/len(expected), duplicates=duplicates,
+                  outside=outside, off_grid=off_grid, invalid=invalid,
+                  complete=not (missing or duplicates or outside or off_grid or invalid))
+    return rows, report
+
+def csv_text(rows):
+    stream = io.StringIO(newline="")
+    writer = csv.DictWriter(stream, fieldnames=FIELDS)
+    writer.writeheader()
+    writer.writerows(rows)
+    return stream.getvalue()
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--session", action="append", help="YYYY-MM-DD:SYMBOL; repita se necessário")
+    ap.add_argument("--feed", choices=("sip","iex"), default="sip")
+    ap.add_argument("--output", default="mcl_alpaca_geometry.zip")
+    args = ap.parse_args()
+    sessions = list(dict.fromkeys(parse_session(s) for s in (args.session or DEFAULT)))
+    ny, py = ZoneInfo("America/New_York"), ZoneInfo("America/Asuncion")
+    key = os.getenv("APCA_API_KEY_ID") or os.getenv("ALPACA_API_KEY") or getpass.getpass("Alpaca API key: ")
+    secret = os.getenv("APCA_API_SECRET_KEY") or os.getenv("ALPACA_SECRET_KEY") or os.getenv("ALPACA_API_SECRET") or getpass.getpass("Alpaca API secret: ")
+    if not key or not secret:
+        ap.error("Credenciais ausentes")
+    headers = {"APCA-API-KEY-ID":key,"APCA-API-SECRET-KEY":secret}
+    reports = []
+    combined = []
+    with zipfile.ZipFile(args.output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for day, symbol in sessions:
+            # Default sessions are full regular sessions. Custom dates must also
+            # be full sessions; any absent slots will be reported, not fabricated.
+            start = datetime.combine(day, clock(9,30),ny).astimezone(UTC)
+            end = datetime.combine(day, clock(16),ny).astimezone(UTC)
+            for minutes in (1,5,10):
+                prefix=f"{day}_{symbol}_{minutes}min"
+                try:
+                    raw = fetch(symbol,minutes,start,end,args.feed,headers)
+                    archive.writestr("raw/"+prefix+".json",json.dumps(raw,ensure_ascii=False))
+                    rows, report = audit(raw,day,symbol,minutes,start,end,args.feed,py)
+                    archive.writestr("csv/"+prefix+".csv",csv_text(rows))
+                    combined.extend(rows)
+                    reports.append(report)
+                    print(f"{prefix}: {report['valid']}/{report['expected']} barras",flush=True)
+                except (RuntimeError, ValueError, KeyError) as exc:
+                    reports.append(dict(date=day.isoformat(),symbol=symbol,minutes=minutes,
+                                        feed=args.feed,complete=False,error=str(exc)))
+                    print(f"{prefix}: {exc}",flush=True)
+        archive.writestr("candles.csv",csv_text(combined))
+        archive.writestr("coverage.json",json.dumps(reports,ensure_ascii=False,indent=2))
+        archive.writestr("metadata.json",json.dumps(dict(feed=args.feed,adjustment="raw",
+            timeframes=[1,5,10], session="09:30-16:00 America/New_York",
+            collected_utc=datetime.now(UTC).isoformat(), source=URL),indent=2))
+    print(f"Arquivo: {args.output}")
+    if not all(r["complete"] for r in reports):
+        print("ATENÇÃO: cobertura incompleta; confira coverage.json. Nenhuma lacuna foi preenchida.")
+        return 2
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
