@@ -5,6 +5,12 @@ Uso: python scripts/mcl_collect_alpaca_geometry.py --provider yahoo
 Padrão: CAPR, 07 a 11/12/2026 em 1m e 5m; 04/12 em 5m (warmup ATR).
 Alpaca permanece disponível somente com --provider alpaca; requer python-dotenv.
 Nenhuma troca de provedor ou preenchimento de lacunas é realizado.
+Estudo da abertura MCL-074:
+  python scripts/mcl_collect_alpaca_geometry.py --opening-study --provider alpaca --feed sip
+Coleta 1m e 5m dos 23 pregões-alvo de 10/11 a 11/12/2026,
+mais 5m do pregão imediatamente anterior de cada ativo para o ATR.
+O ZIP distingue os dois planos históricos do Rotation; não os trata como
+uma única revisão do Rotation. Preços são consultados na fonte a cada execução.
 """
 import argparse
 import csv
@@ -26,6 +32,57 @@ DEFAULT = [
     "2026-12-07:CAPR", "2026-12-08:CAPR", "2026-12-09:CAPR",
     "2026-12-10:CAPR", "2026-12-11:CAPR",
 ]
+# Frozen evaluation dates/targets from the two exported rotation_plan.csv files.
+# These are session identifiers, not fixed historical quotes.
+OPENING_STUDY = [
+    ("2026-11-10", "ADEA"), ("2026-11-11", "ADEA"),
+    ("2026-11-12", "CAT"), ("2026-11-13", "CAT"),
+    ("2026-11-16", "CAT"), ("2026-11-17", "CAT"),
+    ("2026-11-18", "ADEA"), ("2026-11-19", "ADEA"),
+    ("2026-11-20", "ADEA"), ("2026-11-23", "ADEA"),
+    ("2026-11-24", "CAT"), ("2026-11-25", "CAT"),
+    ("2026-11-27", "AVGO"),
+    ("2026-11-30", "CAPR"), ("2026-12-01", "CAPR"),
+    ("2026-12-02", "CAPR"), ("2026-12-03", "CAPR"),
+    ("2026-12-04", "CAPR"), ("2026-12-07", "CAPR"),
+    ("2026-12-08", "CAPR"), ("2026-12-09", "CAPR"),
+    ("2026-12-10", "CAPR"), ("2026-12-11", "CAPR"),
+]
+# Actual regular-session calendar for this frozen study: Thanksgiving is
+# excluded; Friday 27 Nov closes at 13:00 New York (42 native 5m bars).
+OPENING_STUDY_EARLY_CLOSE = {date(2026, 11, 27): clock(13)}
+OPENING_STUDY_COHORTS = {
+    "additional": {
+        "source_job_id": "7fa3f8ffddf34b17b3ff6f6c98c69047",
+        "rotation_strategy_id": "candidate-a-conservative-stateful-2026-08-eacf2298-41254743",
+        "rotation_revision": 1,
+        "rotation_configuration_hash": "fac52b7e8ba25a916b5570a69de29a2fc970ffb1166868aa8de26330dba9dc67",
+    },
+    "capr_reference": {
+        "source_job_id": "5460387493dc4195a9e405dd2671c6eb",
+        "rotation_strategy_id": "strategy-f4ae877f89ff44eab156da7d16c7bf85",
+        "rotation_revision": 1,
+        "rotation_configuration_hash": "1a63377f41c7344f646ef1b8f0f3b8ffa83b98f52222b5b32974a9d09890db63",
+    },
+}
+
+
+def opening_study_plan():
+    previous = date(2026, 11, 9)
+    requests = {}
+    targets = []
+    for index, (day_text, symbol) in enumerate(OPENING_STUDY):
+        day = date.fromisoformat(day_text)
+        cohort = "additional" if index < 13 else "capr_reference"
+        targets.append(dict(date=day_text, symbol=symbol, cohort=cohort,
+                            previous_session=previous.isoformat(),
+                            **OPENING_STUDY_COHORTS[cohort]))
+        requests.setdefault((previous, symbol), set()).add(5)
+        requests.setdefault((day, symbol), set()).update((1, 5))
+        previous = day
+    return targets, {key: sorted(value) for key, value in sorted(requests.items())}
+
+
 DEFAULT_MINUTES = (1, 5)
 CHUNK_MINUTES = 90
 URL = "https://data.alpaca.markets/v2/stocks/bars"
@@ -169,6 +226,8 @@ def csv_text(rows):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--session", action="append", help="YYYY-MM-DD:SYMBOL; repita se necessário")
+    ap.add_argument("--opening-study", action="store_true",
+                    help="Plano MCL-074: 23 pregões-alvo + warmup 5m por ativo; exige Alpaca SIP")
     ap.add_argument("--provider", choices=("yahoo","alpaca"), default="yahoo")
     ap.add_argument("--feed", choices=("sip","iex"), default="sip")
     ap.add_argument("--minutes", action="append", type=int, choices=(1, 5, 10),
@@ -176,13 +235,24 @@ def main():
     ap.add_argument("--output", help="Caminho ZIP; padrão depende do provedor")
     ap.add_argument("--env-file", type=Path, default=Path(__file__).resolve().parents[1] / ".env", help="Arquivo .env local (padrão: raiz do TCC)")
     args = ap.parse_args()
-    sessions = list(dict.fromkeys(parse_session(s) for s in (args.session or DEFAULT)))
-    timeframes = list(dict.fromkeys(args.minutes or DEFAULT_MINUTES))
+    targets, study_requests = [], {}
+    if args.opening_study:
+        if args.session or args.minutes:
+            ap.error("--opening-study já define datas, ativos e intervalos; não combine com --session ou --minutes")
+        if args.provider != "alpaca" or args.feed != "sip":
+            ap.error("--opening-study exige --provider alpaca --feed sip")
+        targets, study_requests = opening_study_plan()
+        sessions = list(study_requests)
+        timeframes = [1, 5]
+    else:
+        sessions = list(dict.fromkeys(parse_session(s) for s in (args.session or DEFAULT)))
+        timeframes = list(dict.fromkeys(args.minutes or DEFAULT_MINUTES))
     ny, py = ZoneInfo("America/New_York"), ZoneInfo("America/Asuncion")
     if args.provider == "yahoo" and any(m not in (1,5) for m in timeframes):
         ap.error("Yahoo aceita apenas --minutes 1 e --minutes 5")
     if args.output is None:
-        args.output = f"mcl_{args.provider}_capr_2026-12-04_11.zip"
+        args.output = ("mcl074_alpaca_sip_abertura_2026-11-10_2026-12-11.zip"
+                       if args.opening_study else f"mcl_{args.provider}_capr_2026-12-04_11.zip")
     feed = "yahoo" if args.provider == "yahoo" else args.feed
     headers = {}
     if args.provider == "alpaca":
@@ -197,14 +267,18 @@ def main():
     combined = []
     with zipfile.ZipFile(args.output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for day, symbol in sessions:
-            # Default sessions are full regular sessions. Custom dates must also
-            # be full sessions; any absent slots will be reported, not fabricated.
+            # The opening-study calendar explicitly includes the shortened
+            # 27 Nov session. Other custom dates retain the original full-session
+            # contract. Any absent slots are reported, not fabricated.
             start = datetime.combine(day, clock(9,30),ny).astimezone(UTC)
-            end = datetime.combine(day, clock(16),ny).astimezone(UTC)
+            closing = OPENING_STUDY_EARLY_CLOSE.get(day, clock(16)) if args.opening_study else clock(16)
+            end = datetime.combine(day, closing, ny).astimezone(UTC)
             # Only the 5m warmup is needed on Dec 4; it is outside the short
             # Yahoo 1m history window. Explicit custom sessions are not changed.
             selected = [5] if (args.provider == "yahoo" and args.session is None
                                and args.minutes is None and day == date(2026,12,4)) else timeframes
+            if args.opening_study:
+                selected = study_requests[(day, symbol)]
             for minutes in selected:
                 prefix=f"{day}_{symbol}_{minutes}min"
                 try:
@@ -226,10 +300,30 @@ def main():
                     print(f"{prefix}: {exc}",flush=True)
         archive.writestr("candles.csv",csv_text(combined))
         archive.writestr("coverage.json",json.dumps(reports,ensure_ascii=False,indent=2))
+        if args.opening_study:
+            # A missing 1m bar is reported, never imputed. Warmup data may also
+            # be an evaluation session for the same asset.
+            index = {(r["date"], r["symbol"], r["minutes"]): r for r in reports}
+            study_rows = []
+            for target in targets:
+                day, symbol = target["date"], target["symbol"]
+                prior = target["previous_session"]
+                dependencies = {
+                    "target_1m": index.get((day, symbol, 1)),
+                    "target_5m": index.get((day, symbol, 5)),
+                    "warmup_5m": index.get((prior, symbol, 5)),
+                }
+                study_rows.append(dict(**target, coverage=dependencies,
+                    complete=all(r is not None and r.get("complete", False)
+                                 for r in dependencies.values())))
+            archive.writestr("opening_study_plan.json", json.dumps(study_rows, ensure_ascii=False, indent=2))
         archive.writestr("metadata.json",json.dumps(dict(provider=args.provider,feed=feed,adjustment="raw",
             timeframes=timeframes, chunk_minutes=CHUNK_MINUTES if args.provider == "alpaca" else None,
             requested_sessions=[dict(date=day.isoformat(), symbol=symbol) for day,symbol in sessions],
-            session="09:30-16:00 America/New_York",
+            session=("XNYS regular; 27/11/2026 09:30-13:00 America/New_York"
+                     if args.opening_study else "09:30-16:00 America/New_York"),
+            profile="mcl074_opening_study" if args.opening_study else "default",
+            target_sessions=targets if args.opening_study else None,
             collected_utc=datetime.now(UTC).isoformat(),
             source="Yahoo Finance via yfinance" if args.provider == "yahoo" else URL,
             requested_intervals=[dict(date=r["date"], symbol=r["symbol"], minutes=r["minutes"]) for r in reports]),indent=2))
