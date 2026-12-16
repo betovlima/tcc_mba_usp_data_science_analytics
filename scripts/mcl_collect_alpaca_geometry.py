@@ -9,6 +9,9 @@ Estudo da abertura MCL-074:
   python scripts/mcl_collect_alpaca_geometry.py --opening-study --provider alpaca --feed sip
 Coleta 1m e 5m dos 23 pregões-alvo de 10/11 a 11/12/2026,
 mais 5m do pregão imediatamente anterior de cada ativo para o ATR.
+Pesquisa Intraday exclusivamente 5m (02 a 15/12/2026):
+  python scripts/mcl_collect_alpaca_geometry.py --intraday-5m-study --provider alpaca --feed sip
+Inclui 20 pregões anteriores por ativo para aquecimento; não coleta 1m.
 O ZIP distingue os dois planos históricos do Rotation; não os trata como
 uma única revisão do Rotation. Preços são consultados na fonte a cada execução.
 """
@@ -81,6 +84,41 @@ def opening_study_plan():
         requests.setdefault((day, symbol), set()).update((1, 5))
         previous = day
     return targets, {key: sorted(value) for key, value in sorted(requests.items())}
+
+
+# Fixed evaluation dates, not fixed prices. Dec 2-11 come from the earlier
+# exported CAPR plan; Dec 14-15 from CAPR audit context, not a new Rotation export.
+INTRADAY_5M_DATES = tuple(date(2026, 12, d) for d in (2,3,4,7,8,9,10,11,14,15))
+INTRADAY_5M_WARMUP = 20
+
+def intraday_5m_plan(overrides=None):
+    # Calendar for the bounded Nov-Dec 2026 research period.
+    # Thanksgiving is closed; Nov 27 has a 13:00 New York close.
+    selected = {day: "CAPR" for day in INTRADAY_5M_DATES}
+    explicit = {}
+    for item in overrides or []:
+        day, symbol = parse_session(item)
+        if day not in selected or day in explicit:
+            raise ValueError("Use uma única sessão por data-alvo (02 a 15/12/2026)")
+        explicit[day] = symbol
+    selected.update(explicit)
+    requests, targets = {}, []
+    for day, symbol in sorted(selected.items()):
+        prior, cursor = [], day
+        while len(prior) < INTRADAY_5M_WARMUP:
+            cursor -= timedelta(days=1)
+            if cursor.weekday() < 5 and cursor != date(2026,11,26):
+                prior.append(cursor)
+        prior.reverse()
+        for warm in prior:
+            requests[(warm, symbol)] = [5]
+        requests[(day, symbol)] = [5]
+        targets.append(dict(date=day.isoformat(), symbol=symbol,
+            plan_source=("explicit_session" if day in explicit else
+                         "prior_exported_capr_plan" if day.day <= 11 else
+                         "capr_audit_reference_unverified_rotation"),
+            warmup_sessions=[d.isoformat() for d in prior]))
+    return targets, dict(sorted(requests.items()))
 
 
 DEFAULT_MINUTES = (1, 5)
@@ -228,6 +266,8 @@ def main():
     ap.add_argument("--session", action="append", help="YYYY-MM-DD:SYMBOL; repita se necessário")
     ap.add_argument("--opening-study", action="store_true",
                     help="Plano MCL-074: 23 pregões-alvo + warmup 5m por ativo; exige Alpaca SIP")
+    ap.add_argument("--intraday-5m-study", action="store_true",
+                    help="Intraday 02–15/12/2026, somente 5m, mais 20 pregões de warmup por ativo; --session permite corrigir o plano")
     ap.add_argument("--provider", choices=("yahoo","alpaca"), default="yahoo")
     ap.add_argument("--feed", choices=("sip","iex"), default="sip")
     ap.add_argument("--minutes", action="append", type=int, choices=(1, 5, 10),
@@ -236,7 +276,18 @@ def main():
     ap.add_argument("--env-file", type=Path, default=Path(__file__).resolve().parents[1] / ".env", help="Arquivo .env local (padrão: raiz do TCC)")
     args = ap.parse_args()
     targets, study_requests = [], {}
-    if args.opening_study:
+    if args.opening_study and args.intraday_5m_study:
+        ap.error("Escolha somente um perfil de pesquisa")
+    if args.intraday_5m_study:
+        if args.minutes:
+            ap.error("--intraday-5m-study usa exclusivamente 5m")
+        try:
+            targets, study_requests = intraday_5m_plan(args.session)
+        except ValueError as exc:
+            ap.error(str(exc))
+        sessions = list(study_requests)
+        timeframes = [5]
+    elif args.opening_study:
         if args.session or args.minutes:
             ap.error("--opening-study já define datas, ativos e intervalos; não combine com --session ou --minutes")
         if args.provider != "alpaca" or args.feed != "sip":
@@ -252,7 +303,9 @@ def main():
         ap.error("Yahoo aceita apenas --minutes 1 e --minutes 5")
     if args.output is None:
         args.output = ("mcl074_alpaca_sip_abertura_2026-11-10_2026-12-11.zip"
-                       if args.opening_study else f"mcl_{args.provider}_capr_2026-12-04_11.zip")
+                       if args.opening_study else
+                       f"mcl_intraday_5m_{args.provider}_{args.feed if args.provider == 'alpaca' else 'native'}_2026-12-02_15.zip"
+                       if args.intraday_5m_study else f"mcl_{args.provider}_capr_2026-12-04_11.zip")
     feed = "yahoo" if args.provider == "yahoo" else args.feed
     headers = {}
     if args.provider == "alpaca":
@@ -271,13 +324,13 @@ def main():
             # 27 Nov session. Other custom dates retain the original full-session
             # contract. Any absent slots are reported, not fabricated.
             start = datetime.combine(day, clock(9,30),ny).astimezone(UTC)
-            closing = OPENING_STUDY_EARLY_CLOSE.get(day, clock(16)) if args.opening_study else clock(16)
+            closing = OPENING_STUDY_EARLY_CLOSE.get(day, clock(16)) if (args.opening_study or args.intraday_5m_study) else clock(16)
             end = datetime.combine(day, closing, ny).astimezone(UTC)
             # Only the 5m warmup is needed on Dec 4; it is outside the short
             # Yahoo 1m history window. Explicit custom sessions are not changed.
             selected = [5] if (args.provider == "yahoo" and args.session is None
                                and args.minutes is None and day == date(2026,12,4)) else timeframes
-            if args.opening_study:
+            if args.opening_study or args.intraday_5m_study:
                 selected = study_requests[(day, symbol)]
             for minutes in selected:
                 prefix=f"{day}_{symbol}_{minutes}min"
@@ -317,13 +370,28 @@ def main():
                     complete=all(r is not None and r.get("complete", False)
                                  for r in dependencies.values())))
             archive.writestr("opening_study_plan.json", json.dumps(study_rows, ensure_ascii=False, indent=2))
+        if args.intraday_5m_study:
+            index = {(r["date"], r["symbol"], r["minutes"]): r for r in reports}
+            study_rows = []
+            for target in targets:
+                day, symbol = target["date"], target["symbol"]
+                deps = [index.get((d, symbol, 5)) for d in target["warmup_sessions"]]
+                evaluation = index.get((day, symbol, 5))
+                study_rows.append(dict(**target,
+                    evaluation_coverage=evaluation,
+                    warmup_coverage=deps,
+                    complete=all(r is not None and r.get("complete", False)
+                                 for r in [evaluation, *deps])))
+            archive.writestr("intraday_5m_study_plan.json", json.dumps(study_rows, ensure_ascii=False, indent=2))
         archive.writestr("metadata.json",json.dumps(dict(provider=args.provider,feed=feed,adjustment="raw",
             timeframes=timeframes, chunk_minutes=CHUNK_MINUTES if args.provider == "alpaca" else None,
             requested_sessions=[dict(date=day.isoformat(), symbol=symbol) for day,symbol in sessions],
             session=("XNYS regular; 27/11/2026 09:30-13:00 America/New_York"
-                     if args.opening_study else "09:30-16:00 America/New_York"),
-            profile="mcl074_opening_study" if args.opening_study else "default",
-            target_sessions=targets if args.opening_study else None,
+                     if (args.opening_study or args.intraday_5m_study) else "09:30-16:00 America/New_York"),
+            profile="mcl074_opening_study" if args.opening_study else
+                    "intraday_5m_study" if args.intraday_5m_study else "default",
+            target_sessions=targets if (args.opening_study or args.intraday_5m_study) else None,
+            warmup_sessions_per_target=INTRADAY_5M_WARMUP if args.intraday_5m_study else None,
             collected_utc=datetime.now(UTC).isoformat(),
             source="Yahoo Finance via yfinance" if args.provider == "yahoo" else URL,
             requested_intervals=[dict(date=r["date"], symbol=r["symbol"], minutes=r["minutes"]) for r in reports]),indent=2))
