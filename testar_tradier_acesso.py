@@ -6,6 +6,12 @@ Exemplo: python testar_tradier_acesso.py --symbol CAPR --session 2026-12-16
 Use --ws-seconds 0 para testar exclusivamente REST. No Spyder: %run com os
 mesmos argumentos. Resultados em output/tradier_access/, sem credenciais.
 
+Historico Tradier (1min e 5min) para pesquisa, sem WebSocket ou ordens:
+python testar_tradier_acesso.py --export-tradier-1m --symbol CAPR
+Busca ate 20 pregoes encerrados e o dia em andamento se houver candle fechado.
+O limite de retencao da Tradier pode deixar os dias anteriores sem dados.
+Tambem aceita --start AAAA-MM-DD --end AAAA-MM-DD. ZIP em output/tradier_history/.
+
 Pesquisa historica de volume (Alpaca SIP 5Min, raw; sem Tradier ou ordens):
 python testar_tradier_acesso.py --export-ohlcv --start 2026-11-02 --end 2026-12-01 --symbols CAPR DNN MKSI
 Usa as chaves Alpaca ja configuradas no .env e exporta ZIP em output/ohlcv_research/.
@@ -49,7 +55,7 @@ def now():
 
 def call(token, path, params=None, method="GET"):
     # Lista fechada: nunca acessa contas, ordens ou endpoints de execucao.
-    allowed = {("GET", "/markets/quotes"), ("GET", "/markets/timesales"),
+    allowed = {("GET", "/markets/calendar"), ("GET", "/markets/quotes"), ("GET", "/markets/timesales"),
                ("POST", "/markets/events/session")}
     if (method, path) not in allowed:
         raise ValueError("Endpoint nao permitido neste teste")
@@ -361,19 +367,264 @@ def export_ohlcv(args, api_key, secret, out_dir=None, page_reader=historical_pag
     return 0 if complete else 1
 
 
+# Exportação independente de pesquisa. Somente GET de calendário e timesales.
+TRADIER_FIELDS = ("symbol", "session", "at", "time_ny", "open", "high", "low",
+                  "close", "volume", "vwap")
+PRICE_KEYS = ("open", "high", "low", "close")
+
+
+def tradier_get(token, path, params):
+    """Tenta novamente apenas em falha de transporte, HTTP 429 ou 5xx."""
+    code = None
+    for attempt in range(4):
+        if attempt:
+            time.sleep(60 if code == 429 else 2 ** attempt)
+        info, data = call(token, path, params)
+        code = info.get("http_status")
+        if info["status"] == "ok":
+            return data
+        if code in (401, 403):
+            raise HistoricalError(f"http_{code}: confira TRADIER_API_TOKEN Live e permissoes")
+        if code is not None and code != 429 and code < 500:
+            break
+    raise HistoricalError(f"http_{code}" if code else "connection_or_json_error")
+
+
+def tradier_schedule(token, cutoff, limit, start=None, end=None):
+    """Últimos pregões encerrados e, à parte, o pregão aberto até cutoff."""
+    last = end or cutoff.astimezone(NY).date()
+    first = start or (last - timedelta(days=2 * limit + 12))
+    month = last.replace(day=1)
+    sessions = {}
+    while month >= first.replace(day=1):
+        result = tradier_get(token, "/markets/calendar", {"year": month.year, "month": month.month})
+        try:
+            days = rows(result["calendar"]["days"]["day"])
+            if not days:
+                raise ValueError()
+            for item in days:
+                day = date.fromisoformat(item["date"])
+                if not first <= day <= last or item["status"] == "closed":
+                    continue
+                if item["status"] != "open":
+                    raise ValueError()
+                def bound(field):
+                    stamp = datetime.fromisoformat(f"{day}T{item['open'][field]}")
+                    return stamp.replace(tzinfo=NY).astimezone(timezone.utc)
+                opening, closing = bound("start"), bound("end")
+                if not opening < closing or closing - opening > timedelta(hours=9):
+                    raise ValueError()
+                if opening + timedelta(minutes=1) <= cutoff:
+                    sessions[day.isoformat()] = (opening, closing)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise HistoricalError(f"calendario_invalido_{month:%Y-%m}") from None
+        if start is None and sum(close <= cutoff for _, close in sessions.values()) >= limit:
+            break
+        month = (month - timedelta(days=1)).replace(day=1)
+    dates = sorted(sessions)
+    if start is None:
+        closed = [d for d in dates if sessions[d][1] <= cutoff]
+        dates = closed[-limit:] + [d for d in dates if sessions[d][1] > cutoff]
+    if not dates:
+        raise HistoricalError("nenhum_pregao_com_candle_fechado")
+    return {day: sessions[day] for day in dates}
+
+
+def tradier_bars(token, symbol, day, opening, until, minutes):
+    """A chave é o começo UTC do candle. Preserva lacunas e elimina conflitos."""
+    step = timedelta(minutes=minutes)
+    expected = [opening + i * step for i in range((until - opening) // step)]
+    stats = dict(session=day, interval_minutes=minutes, expected=len(expected), invalid=0,
+                 outside=0, duplicate=0, conflict=0, error=None)
+    records, conflicts = {}, set()
+    if expected:
+        params = dict(symbol=symbol, interval=f"{minutes}min", session_filter="open",
+                      start=opening.astimezone(NY).strftime("%Y-%m-%d %H:%M"),
+                      end=(expected[-1] + step).astimezone(NY).strftime("%Y-%m-%d %H:%M"))
+        try:
+            result = tradier_get(token, "/markets/timesales", params)
+            if not isinstance(result, dict) or "series" not in result:
+                raise HistoricalError("invalid_response")
+            series = result["series"]
+            if series is not None and (not isinstance(series, dict) or "data" not in series):
+                raise HistoricalError("invalid_series")
+            raw = series["data"] if series is not None else None
+            if raw is not None and not isinstance(raw, (list, dict)):
+                raise HistoricalError("invalid_data")
+        except HistoricalError as exc:
+            if str(exc).startswith(("http_401", "http_403")):
+                raise
+            stats["error"] = str(exc)
+            raw = None
+        stats["fetched_utc"] = now().isoformat()
+        allowed = set(expected)
+        for row in raw if isinstance(raw, list) else rows(raw):
+            try:
+                if row.get("timestamp") is not None:
+                    stamp = float(row["timestamp"])
+                    at = datetime.fromtimestamp(stamp / 1000 if stamp >= 1e12 else stamp, timezone.utc)
+                else:
+                    at = datetime.fromisoformat(row["time"].replace("Z", "+00:00"))
+                    at = (at if at.tzinfo else at.replace(tzinfo=NY)).astimezone(timezone.utc)
+                if at not in allowed:
+                    stats["outside"] += 1
+                    continue
+                prices = [float(row[k]) for k in PRICE_KEYS]
+                o, high, low, c = prices
+                volume = float(row["volume"])
+                vwap = float(row["vwap"]) if row.get("vwap") is not None else None
+                if (not all(math.isfinite(x) and x > 0 for x in prices)
+                        or not low <= min(o, c) <= max(o, c) <= high
+                        or not volume.is_integer() or volume < 0):
+                    raise ValueError()
+                rec = dict(symbol=symbol, session=day, at=at.isoformat(),
+                           time_ny=at.astimezone(NY).isoformat(), open=o, high=high, low=low,
+                           close=c, volume=int(volume), vwap=vwap if vwap and math.isfinite(vwap) else None)
+            except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError):
+                stats["invalid"] += 1
+                continue
+            if at in conflicts:
+                continue
+            if at in records:
+                if records[at] == rec:
+                    stats["duplicate"] += 1
+                else:
+                    del records[at]
+                    conflicts.add(at)
+                    stats["conflict"] += 1
+            else:
+                records[at] = rec
+    missing = [t.isoformat() for t in expected if t not in records]
+    stats.update(observed=len(records), missing=len(missing), missing_at_utc=missing)
+    return dict(sorted(records.items())), stats
+
+
+def check_five(symbol, day, opening, until, one, five):
+    """Também compara grupos parciais, sem inferir que houve minuto sem negócios."""
+    for i in range((until - opening) // FIVE_MINUTES):
+        at = opening + i * FIVE_MINUTES
+        part = [one[t] for t in (at + timedelta(minutes=j) for j in range(5)) if t in one]
+        ref = five.get(at)
+        equal = volume_delta = None
+        if part and ref:
+            agg = (part[0]["open"], max(x["high"] for x in part),
+                   min(x["low"] for x in part), part[-1]["close"])
+            equal = all(math.isclose(v, ref[k], rel_tol=1e-9, abs_tol=1e-8)
+                        for k, v in zip(PRICE_KEYS, agg))
+            volume_delta = sum(x["volume"] for x in part) - ref["volume"]
+        yield dict(symbol=symbol, session=day, at=at.isoformat(), minutes=len(part),
+                   native_5m=bool(ref), ohlc_match=equal, volume_delta=volume_delta)
+
+
+def export_tradier(args, token, out_dir=None):
+    started = now()
+    # Congela a janela na largada, com margem de publicação de 10s.
+    cutoff = (started - timedelta(seconds=10)).replace(second=0, microsecond=0)
+    sessions = tradier_schedule(token, cutoff, args.sessions, args.start, args.end)
+    symbol = args.symbol
+    data = {1: [], 5: []}
+    coverage, checks, diagnostics = [], [], []
+    print(f"{symbol} | Tradier | {min(sessions)} a {max(sessions)} | apenas sessao regular NY", flush=True)
+    fatal = None
+    for day, (opening, closing) in sessions.items():
+        until = min(closing, cutoff)
+        try:
+            one, d1 = tradier_bars(token, symbol, day, opening, until, 1)
+            time.sleep(0.55)
+            five, d5 = tradier_bars(token, symbol, day, opening, until, 5)
+            time.sleep(0.55)
+        except (HistoricalError, KeyboardInterrupt) as exc:
+            fatal = str(exc) if isinstance(exc, HistoricalError) else "interrompido"
+            if not coverage:
+                raise HistoricalError(fatal) from None
+            break
+        data[1].extend(one.values())
+        data[5].extend(five.values())
+        diagnostics.extend([d1, d5])
+        groups = list(check_five(symbol, day, opening, until, one, five))
+        checks.extend(groups)
+        errors = [x["error"] for x in (d1, d5) if x["error"]]
+        compared = sum(x["ohlc_match"] is not None for x in groups)
+        match = sum(x["ohlc_match"] is True for x in groups)
+        status = ("error" if errors else "empty" if not one else
+                  "partial" if d1["missing"] or d5["missing"] or match != len(groups)
+                  or any(d["invalid"] or d["conflict"] for d in (d1, d5)) else "complete")
+        coverage.append(dict(symbol=symbol, session=day, session_closed=closing <= cutoff,
+                             opening_utc=opening.isoformat(), closing_utc=closing.isoformat(),
+                             through_utc=until.isoformat(), expected_1m=d1["expected"],
+                             observed_1m=len(one), missing_1m=d1["missing"],
+                             opening_15m=sum(t < opening + timedelta(minutes=15) for t in one),
+                             expected_5m=d5["expected"], observed_5m=len(five), compared=compared,
+                             matched_ohlc=match, status=status, errors=";".join(errors)))
+        print(f"{day} | 1m {len(one)}/{d1['expected']} | 5m {len(five)}/{d5['expected']} | "
+              f"OHLC {match}/{compared} | {status} {' '.join(errors)}"
+              + (" (em andamento)" if closing > cutoff else ""), flush=True)
+    complete = not fatal and all(r["session_closed"] and r["status"] == "complete" for r in coverage)
+    manifest = dict(schema="mct_tradier_history_v1", source="Tradier Time & Sales", symbol=symbol,
+                    timestamp="candle_start", timezone="UTC", session_timezone="America/New_York",
+                    regular_session_only=True, fill_missing=False, started_utc=started.isoformat(),
+                    cutoff_utc=cutoff.isoformat(), finished_utc=now().isoformat(), requested=list(sessions),
+                    unprocessed=list(sessions)[len(coverage):], diagnostics=diagnostics, error=fatal,
+                    rows_1m=len(data[1]), rows_5m=len(data[5]), status="complete" if complete else "partial",
+                    note="Cada arquivo e um snapshot historico, nao um registro da chegada ao vivo. "
+                         "Lacuna nao comprova ausencia de negocios. Em andamento: apenas barras fechadas.")
+    out = out_dir or ROOT / "output" / "tradier_history"
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"tradier_{symbol}_1m_5m_{started:%Y%m%dT%H%M%S%fZ}.zip"
+    fields = ("symbol", "session", "at", "minutes", "native_5m", "ohlc_match", "volume_delta")
+    with zipfile.ZipFile(path, "x", zipfile.ZIP_DEFLATED) as z:
+        for minutes in (1, 5):
+            z.writestr(f"candles_{minutes}m.csv", as_csv(data[minutes], TRADIER_FIELDS))
+        z.writestr("coverage.csv", as_csv(coverage, tuple(coverage[0])))
+        z.writestr("comparison_5m.csv", as_csv(checks, fields))
+        z.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+    print("ZIP:", path)
+    if fatal:
+        print("Coleta interrompida:", fatal)
+    print("Total 1m:", len(data[1]), "| 5m:", len(data[5]),
+          "| pregoes com dados de 1m:", sum(r["observed_1m"] > 0 for r in coverage))
+    if not complete:
+        print("ZIP parcial. Consulte coverage.csv e manifest.json. Nao foram preenchidas lacunas.")
+    return 1 if fatal or not data[1] or any(r["status"] == "error" for r in coverage) else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--symbol", default="CAPR", type=str.upper)
     parser.add_argument("--session", type=date.fromisoformat, default=datetime.now(NY).date())
     parser.add_argument("--ws-seconds", type=int, default=30)
-    parser.add_argument("--export-ohlcv", action="store_true", help="Exporta OHLCV historico Alpaca SIP em ZIP")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--export-tradier-1m", action="store_true", help="Exporta Tradier regular 1m/5m em ZIP")
+    parser.add_argument("--sessions", type=int, help="Numero de pregoes encerrados da Tradier (padrao 20)")
+    modes.add_argument("--export-ohlcv", action="store_true", help="Exporta OHLCV historico Alpaca SIP em ZIP")
     parser.add_argument("--start", type=date.fromisoformat, help="Primeiro dia da janela de pesquisa")
     parser.add_argument("--end", type=date.fromisoformat, help="Ultimo dia da janela de pesquisa (inclusivo)")
-    parser.add_argument("--symbols", nargs="+", type=str.upper, default=["CAPR", "DNN", "MKSI"])
+    parser.add_argument("--symbols", nargs="+", type=str.upper, default=None)
     parser.add_argument("--warmup-days", type=int, default=24, help="Dias corridos anteriores para aquecimento")
     args = parser.parse_args()
     load_dotenv(ROOT / ".env")
+    if args.sessions is not None and not args.export_tradier_1m:
+        parser.error("--sessions exige --export-tradier-1m")
+    if args.export_tradier_1m:
+        if args.symbols is not None or not re.fullmatch(r"[A-Z0-9.\-]{1,15}", args.symbol):
+            parser.error("Use --symbol com um unico ticker valido.")
+        if (args.start is None) != (args.end is None):
+            parser.error("Informe --start e --end juntos ou omita ambos.")
+        if args.start is not None:
+            if args.sessions is not None or not args.start <= args.end <= now().astimezone(NY).date():
+                parser.error("Use um intervalo passado ou ate hoje, sem --sessions.")
+        args.sessions = 20 if args.sessions is None else args.sessions
+        if not 1 <= args.sessions <= 20:
+            parser.error("Use --sessions de 1 a 20 ou um intervalo explicito --start e --end.")
+        token = os.getenv("TRADIER_API_TOKEN", "").strip()
+        if not token:
+            parser.exit(2, "Defina TRADIER_API_TOKEN no .env local (token Live).\n")
+        try:
+            return export_tradier(args, token)
+        except HistoricalError as exc:
+            parser.exit(2, f"Falha na coleta Tradier: {exc}\n")
     if args.export_ohlcv:
+        args.symbols = args.symbols or ["CAPR", "DNN", "MKSI"]
         if args.start is None or args.end is None or args.start > args.end:
             parser.error("Informe --start e --end em ordem cronologica.")
         if args.end >= datetime.now(NY).date() or not 7 <= args.warmup_days <= 365:
