@@ -592,19 +592,21 @@ def export_tradier(args, token, out_dir=None):
 def export_tradier_u75(args, token):
     """Coleta por ativo com checkpoints ZIP e consolidacao sem preencher lacunas."""
     import hashlib
-    if args.u75_file:
-        symbols = list(dict.fromkeys(re.split(r"[\s,;]+", Path(args.u75_file).read_text(encoding="utf-8-sig").strip().upper())))
+    custom = bool(args.candidates_file)
+    if args.u75_file or custom:
+        symbols = list(dict.fromkeys(re.split(r"[\s,;]+", Path(args.candidates_file or args.u75_file).read_text(encoding="utf-8-sig").strip().upper())))
     else:
         from engine.configuracao import ASSETS
         symbols = list(ASSETS)
-    if len(symbols) != 75 or not all(re.fullmatch(r"[A-Z0-9.\-]{1,15}", x) for x in symbols):
-        raise HistoricalError("u75.txt deve conter exatamente 75 tickers distintos e validos")
+    if (not custom and len(symbols) != 75) or not symbols or not all(re.fullmatch(r"[A-Z0-9.\-]{1,15}", x) for x in symbols):
+        raise HistoricalError("Lista invalida: use tickers validos; U75 exige 75 distintos")
     if args.start is None or args.end is None:
         raise HistoricalError("U75 exige --start e --end para congelar a janela")
     if args.end >= now().astimezone(NY).date() and now().astimezone(NY).hour < 16:
         raise HistoricalError("Aguarde o encerramento do ultimo pregao")
+    prefix = "candidates" if custom else "u75"
     key = hashlib.sha256(",".join(symbols).encode()).hexdigest()[:12]
-    out = ROOT / "output" / "tradier_history" / f"u75_{args.start}_{args.end}_{key}"
+    out = ROOT / "output" / "tradier_history" / f"{prefix}_{args.start}_{args.end}_{key}"
     out.mkdir(parents=True, exist_ok=True)
     names = ("candles_1m.csv", "candles_5m.csv", "coverage.csv", "comparison_5m.csv")
     manifests = []
@@ -617,12 +619,12 @@ def export_tradier_u75(args, token):
                     if z.testzip() is not None or m["symbol"] != symbol or m["error"] or m["unprocessed"]:
                         raise ValueError("checkpoint incompleto")
                 manifests.append(m)
-                print(f"{i}/75 {symbol}: checkpoint", flush=True)
+                print(f"{i}/{len(symbols)} {symbol}: checkpoint", flush=True)
                 continue
             except (ValueError, KeyError, OSError, zipfile.BadZipFile):
                 checkpoint.unlink()
         args.symbol = symbol
-        print(f"{i}/75 {symbol}", flush=True)
+        print(f"{i}/{len(symbols)} {symbol}", flush=True)
         before = set(out.glob(f"tradier_{symbol}_1m_5m_*.zip"))
         rc = export_tradier(args, token, out_dir=out)
         new = set(out.glob(f"tradier_{symbol}_1m_5m_*.zip")) - before
@@ -635,8 +637,8 @@ def export_tradier_u75(args, token):
             raise HistoricalError(f"coleta interrompida de {symbol}")
         candidate.replace(checkpoint)
         manifests.append(m)
-    target = out / "tradier_u75.zip"
-    temp = out / "tradier_u75.tmp"
+    target = out / f"tradier_{prefix}.zip"
+    temp = out / f"tradier_{prefix}.tmp"
     with zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as dest:
         for name in names:
             with dest.open(name, "w") as writer:
@@ -647,13 +649,13 @@ def export_tradier_u75(args, token):
                                 reader.readline()
                             for line in reader:
                                 writer.write(line)
-        dest.writestr("manifest.json", json.dumps(dict(schema="mct_tradier_u75_v1",
+        dest.writestr("manifest.json", json.dumps(dict(schema=f"mct_tradier_{prefix}_v1",
             source="Tradier Time & Sales", symbols=symbols, start=str(args.start),
             end=str(args.end), fill_missing=False, status="complete" if all(
                 m["status"] == "complete" for m in manifests) else "partial",
             assets=manifests), ensure_ascii=False, indent=2))
     temp.replace(target)
-    print("ZIP U75:", target)
+    print("ZIP:", target)
     return 0
 
 
@@ -665,6 +667,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--export-tradier-1m", action="store_true", help="Exporta Tradier regular 1m/5m em ZIP")
     parser.add_argument("--u75", action="store_true", help="Usa ASSETS de engine/configuracao.py")
+    parser.add_argument("--candidates-file", help="Lista de candidatos de qualquer tamanho; exige --export-tradier-1m")
     parser.add_argument("--u75-file", help="Arquivo com exatamente 75 tickers; exige --export-tradier-1m")
     parser.add_argument("--sessions", type=int, help="Numero de pregoes encerrados da Tradier (padrao 20)")
     modes.add_argument("--export-ohlcv", action="store_true", help="Exporta OHLCV historico Alpaca SIP em ZIP")
@@ -674,7 +677,9 @@ def main():
     parser.add_argument("--warmup-days", type=int, default=24, help="Dias corridos anteriores para aquecimento")
     args = parser.parse_args()
     load_dotenv(ROOT / ".env")
-    if (args.u75 or args.u75_file) and not args.export_tradier_1m:
+    if sum(bool(x) for x in (args.u75, args.u75_file, args.candidates_file)) > 1:
+        parser.error("Escolha apenas uma lista de ativos.")
+    if (args.u75 or args.u75_file or args.candidates_file) and not args.export_tradier_1m:
         parser.error("--u75-file exige --export-tradier-1m")
     if args.sessions is not None and not args.export_tradier_1m:
         parser.error("--sessions exige --export-tradier-1m")
@@ -693,7 +698,7 @@ def main():
         if not token:
             parser.exit(2, "Defina TRADIER_API_TOKEN no .env local (token Live).\n")
         try:
-            return export_tradier_u75(args, token) if (args.u75 or args.u75_file) else export_tradier(args, token)
+            return export_tradier_u75(args, token) if (args.u75 or args.u75_file or args.candidates_file) else export_tradier(args, token)
         except (HistoricalError, OSError) as exc:
             parser.exit(2, f"Falha na coleta Tradier: {exc}\n")
     if args.export_ohlcv:
