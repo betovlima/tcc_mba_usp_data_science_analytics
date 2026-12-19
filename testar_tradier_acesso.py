@@ -654,12 +654,13 @@ def export_tradier_u75(args, token):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--symbol", default="CAPR", type=str.upper)
     parser.add_argument("--session", type=date.fromisoformat, default=datetime.now(NY).date())
     parser.add_argument("--ws-seconds", type=int, default=30)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--export-tradier-1m", action="store_true", help="Exporta Tradier regular 1m/5m em ZIP")
+    parser.add_argument("--u75", action="store_true", help="Usa u75.txt na raiz do TCC")
     parser.add_argument("--u75-file", help="Arquivo com exatamente 75 tickers; exige --export-tradier-1m")
     parser.add_argument("--sessions", type=int, help="Numero de pregoes encerrados da Tradier (padrao 20)")
     modes.add_argument("--export-ohlcv", action="store_true", help="Exporta OHLCV historico Alpaca SIP em ZIP")
@@ -668,6 +669,11 @@ def main():
     parser.add_argument("--symbols", nargs="+", type=str.upper, default=None)
     parser.add_argument("--warmup-days", type=int, default=24, help="Dias corridos anteriores para aquecimento")
     args = parser.parse_args()
+    if args.u75:
+        if args.u75_file is None:
+            args.u75_file = str(ROOT / "u75.txt")
+        if not Path(args.u75_file).is_file():
+            parser.error("Lista oficial U75 ausente: coloque os 75 tickers em u75.txt na raiz do TCC ou informe --u75-file.")
     load_dotenv(ROOT / ".env")
     if args.u75_file and not args.export_tradier_1m:
         parser.error("--u75-file exige --export-tradier-1m")
