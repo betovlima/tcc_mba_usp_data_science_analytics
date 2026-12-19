@@ -15,13 +15,14 @@ def main():
     p.add_argument("--end", required=True)
     p.add_argument("--top", type=int, default=30)
     p.add_argument("--feed", choices=["iex","sip"], default="iex")
+    p.add_argument("--environment", choices=["auto","live","paper"], default="auto")
     a = p.parse_args()
     load_dotenv(ROOT / ".env")
     key = os.getenv("ALPACA_API_KEY_ID") or os.getenv("ALPACA_API_KEY") or os.getenv("APCA_API_KEY_ID")
     secret = os.getenv("ALPACA_SECRET_KEY") or os.getenv("APCA_API_SECRET_KEY")
     if not key or not secret:
         p.error("Credenciais Alpaca ausentes no .env")
-    headers = {"APCA-API-KEY-ID":key,"APCA-API-SECRET-KEY":secret}
+    headers = {"APCA-API-KEY-ID":key.strip(),"APCA-API-SECRET-KEY":secret.strip()}
     def get(url, params):
         for attempt in range(6):
             try:
@@ -31,8 +32,19 @@ def main():
                 if e.code not in (429,500,502,503,504) or attempt==5:
                     raise
                 time.sleep(2**attempt)
-    base = os.getenv("APCA_API_BASE_URL","https://paper-api.alpaca.markets").rstrip("/")
-    assets = get(base+"/v2/assets",{"status":"active","asset_class":"us_equity"})
+    endpoints = {"live":"https://api.alpaca.markets","paper":"https://paper-api.alpaca.markets"}
+    environments = ["live","paper"] if a.environment=="auto" else [a.environment]
+    for env in environments:
+        try:
+            assets = get(endpoints[env]+"/v2/assets",{"status":"active","asset_class":"us_equity"})
+            print(f"Alpaca: ambiente {env} autenticado",flush=True)
+            break
+        except HTTPError as e:
+            if e.code != 401:
+                raise
+            print(f"Alpaca: ambiente {env} retornou 401",flush=True)
+    else:
+        p.error("Credenciais recusadas nos ambientes selecionados. Confira o par de chaves Alpaca no .env; chaves de market data ou OAuth podem nao autorizar /v2/assets.")
     symbols = sorted({x["symbol"] for x in assets if x.get("tradable") and x.get("exchange") in ("NASDAQ","NYSE","AMEX","ARCA","BATS")})
     if "CAPR" not in symbols:
         raise RuntimeError("CAPR ausente do universo negociavel")
