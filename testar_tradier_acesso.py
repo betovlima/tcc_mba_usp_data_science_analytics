@@ -592,7 +592,11 @@ def export_tradier(args, token, out_dir=None):
 def export_tradier_u75(args, token):
     """Coleta por ativo com checkpoints ZIP e consolidacao sem preencher lacunas."""
     import hashlib
-    symbols = list(dict.fromkeys(re.split(r"[\s,;]+", Path(args.u75_file).read_text(encoding="utf-8-sig").strip().upper())))
+    if args.u75_file:
+        symbols = list(dict.fromkeys(re.split(r"[\s,;]+", Path(args.u75_file).read_text(encoding="utf-8-sig").strip().upper())))
+    else:
+        from engine.configuracao import ASSETS
+        symbols = list(ASSETS)
     if len(symbols) != 75 or not all(re.fullmatch(r"[A-Z0-9.\-]{1,15}", x) for x in symbols):
         raise HistoricalError("u75.txt deve conter exatamente 75 tickers distintos e validos")
     if args.start is None or args.end is None:
@@ -660,7 +664,7 @@ def main():
     parser.add_argument("--ws-seconds", type=int, default=30)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--export-tradier-1m", action="store_true", help="Exporta Tradier regular 1m/5m em ZIP")
-    parser.add_argument("--u75", action="store_true", help="Usa u75.txt na raiz do TCC")
+    parser.add_argument("--u75", action="store_true", help="Usa ASSETS de engine/configuracao.py")
     parser.add_argument("--u75-file", help="Arquivo com exatamente 75 tickers; exige --export-tradier-1m")
     parser.add_argument("--sessions", type=int, help="Numero de pregoes encerrados da Tradier (padrao 20)")
     modes.add_argument("--export-ohlcv", action="store_true", help="Exporta OHLCV historico Alpaca SIP em ZIP")
@@ -669,13 +673,8 @@ def main():
     parser.add_argument("--symbols", nargs="+", type=str.upper, default=None)
     parser.add_argument("--warmup-days", type=int, default=24, help="Dias corridos anteriores para aquecimento")
     args = parser.parse_args()
-    if args.u75:
-        if args.u75_file is None:
-            args.u75_file = str(ROOT / "u75.txt")
-        if not Path(args.u75_file).is_file():
-            parser.error("Lista oficial U75 ausente: coloque os 75 tickers em u75.txt na raiz do TCC ou informe --u75-file.")
     load_dotenv(ROOT / ".env")
-    if args.u75_file and not args.export_tradier_1m:
+    if (args.u75 or args.u75_file) and not args.export_tradier_1m:
         parser.error("--u75-file exige --export-tradier-1m")
     if args.sessions is not None and not args.export_tradier_1m:
         parser.error("--sessions exige --export-tradier-1m")
@@ -694,7 +693,7 @@ def main():
         if not token:
             parser.exit(2, "Defina TRADIER_API_TOKEN no .env local (token Live).\n")
         try:
-            return export_tradier_u75(args, token) if args.u75_file else export_tradier(args, token)
+            return export_tradier_u75(args, token) if (args.u75 or args.u75_file) else export_tradier(args, token)
         except (HistoricalError, OSError) as exc:
             parser.exit(2, f"Falha na coleta Tradier: {exc}\n")
     if args.export_ohlcv:
